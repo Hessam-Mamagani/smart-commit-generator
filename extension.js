@@ -19,6 +19,13 @@ const {
   addEntriesToGitignore,
   untrackIgnoredPaths,
 } = require("./gitGuard");
+const {
+  getDefaultModelForProvider,
+  clearLiveModelCache,
+  fetchLiveModelsForProvider,
+  mergeCuratedAndLiveModels,
+  formatShortModelLabel,
+} = require("./modelCatalog");
 
 // Privacy-first anonymous telemetry (zero PII, zero code/diffs/keys; respects IDE & extension opt-out).
 // To activate live analytics: paste your free write-only PostHog project token (phc_...) OR set customEndpoint.
@@ -524,13 +531,10 @@ function normalizeCustomChatUrl(rawUrl) {
   return `${trimmed}/v1/chat/completions`;
 }
 
-function requestOpenAICompatible({
+function sendOpenAICompatibleRequest({
   baseUrl,
   apiKey,
-  model,
-  userContent,
-  systemPrompt = SYSTEM_PROMPT,
-  maxTokens = 600,
+  payloadObj,
   providerName = "AI",
   extraHeaders = {},
   timeoutMs = 45000,
@@ -545,15 +549,7 @@ function requestOpenAICompatible({
     const isHttps = urlObj.protocol === "https:";
     const httpLib = isHttps ? https : http;
 
-    const payload = JSON.stringify({
-      model: model,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userContent },
-      ],
-      temperature: 0.2,
-      max_tokens: maxTokens,
-    });
+    const payload = JSON.stringify(payloadObj);
 
     const headers = {
       "Content-Type": "application/json",
@@ -577,11 +573,12 @@ function requestOpenAICompatible({
       res.on("data", (chunk) => (body += chunk));
       res.on("end", () => {
         if (res.statusCode < 200 || res.statusCode >= 300) {
-          return reject(
-            new Error(
-              `${providerName} API error (${res.statusCode}): ${body.slice(0, 300)}`,
-            ),
+          const err = new Error(
+            `${providerName} API error (${res.statusCode}): ${body.slice(0, 300)}`,
           );
+          err.statusCode = res.statusCode;
+          err.rawBody = body;
+          return reject(err);
         }
         try {
           const json = JSON.parse(body);
@@ -625,6 +622,79 @@ function requestOpenAICompatible({
     req.write(payload);
     req.end();
   });
+}
+
+async function requestOpenAICompatible({
+  baseUrl,
+  apiKey,
+  model,
+  userContent,
+  systemPrompt = SYSTEM_PROMPT,
+  maxTokens = 600,
+  providerName = "AI",
+  extraHeaders = {},
+  timeoutMs = 45000,
+}) {
+  const isOpenAiReasoningOrNextGen =
+    providerName === "OpenAI" && /^(?:o\d|gpt-[5-9])/i.test(String(model || ""));
+  const isOpenAiOSeries =
+    providerName === "OpenAI" && /^o\d/i.test(String(model || ""));
+  const isReasoningModel =
+    isOpenAiReasoningOrNextGen || /reasoner|reasoning|r1/i.test(String(model || ""));
+
+  const effectiveTokens = isReasoningModel ? Math.max(maxTokens * 3, 2048) : maxTokens;
+
+  const payloadObj = {
+    model,
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userContent },
+    ],
+  };
+
+  if (!isOpenAiOSeries) {
+    payloadObj.temperature = 0.2;
+  }
+  if (isOpenAiReasoningOrNextGen) {
+    payloadObj.max_completion_tokens = effectiveTokens;
+  } else {
+    payloadObj.max_tokens = effectiveTokens;
+  }
+
+  try {
+    return await sendOpenAICompatibleRequest({
+      baseUrl,
+      apiKey,
+      payloadObj,
+      providerName,
+      extraHeaders,
+      timeoutMs,
+    });
+  } catch (err) {
+    // Auto-retry cleanly if an endpoint requires max_completion_tokens or default temperature
+    const bodyLower = String(err.rawBody || err.message || "").toLowerCase();
+    if (
+      err.statusCode === 400 &&
+      (bodyLower.includes("max_completion_tokens") ||
+        bodyLower.includes("temperature") ||
+        bodyLower.includes("unsupported_parameter"))
+    ) {
+      const retryPayload = {
+        model,
+        messages: payloadObj.messages,
+        max_completion_tokens: Math.max(maxTokens * 3, 2048),
+      };
+      return await sendOpenAICompatibleRequest({
+        baseUrl,
+        apiKey,
+        payloadObj: retryPayload,
+        providerName,
+        extraHeaders,
+        timeoutMs,
+      });
+    }
+    throw err;
+  }
 }
 
 function requestClaude(
@@ -1088,9 +1158,311 @@ async function storeApiKey(provider, apiKey) {
   }
 }
 
+const PROVIDER_DISPLAY_NAMES = {
+  gemini: "Google Gemini",
+  "vscode-lm": "Built-in IDE AI (Copilot)",
+  groq: "Groq",
+  ollama: "Ollama (Local)",
+  claude: "Anthropic Claude",
+  openai: "OpenAI",
+  openrouter: "OpenRouter",
+  deepseek: "DeepSeek",
+  grok: "Grok (xAI)",
+  custom: "Custom Endpoint",
+};
+
+function getProviderDisplayName(provider) {
+  return PROVIDER_DISPLAY_NAMES[provider] || provider || "AI";
+}
+
+function getSelectedModelForProvider(provider) {
+  const p = provider || getSetting("provider") || "gemini";
+  const configMap = getSetting("providerModels");
+  if (
+    configMap &&
+    typeof configMap === "object" &&
+    typeof configMap[p] === "string" &&
+    configMap[p].trim()
+  ) {
+    return configMap[p].trim();
+  }
+
+  const stateMap = telemetryContext?.globalState?.get("smartCommit.providerModels");
+  if (
+    stateMap &&
+    typeof stateMap === "object" &&
+    typeof stateMap[p] === "string" &&
+    stateMap[p].trim()
+  ) {
+    return stateMap[p].trim();
+  }
+
+  // Legacy single-model override applies only to the currently active provider
+  const activeProvider = getSetting("provider") || "gemini";
+  if (p === activeProvider) {
+    const legacyModel = String(getSetting("model") || "").trim();
+    if (legacyModel) return legacyModel;
+  }
+
+  return getDefaultModelForProvider(p);
+}
+
+async function saveSelectedModelForProvider(provider, modelId) {
+  const p = provider || getSetting("provider") || "gemini";
+  const cleaned = String(modelId || "").trim();
+  const config = vscode.workspace.getConfiguration("smartCommit");
+
+  const inspected = config.inspect("providerModels");
+  const currentMap =
+    inspected && inspected.globalValue && typeof inspected.globalValue === "object"
+      ? { ...inspected.globalValue }
+      : {
+          ...(telemetryContext?.globalState?.get("smartCommit.providerModels") || {}),
+        };
+
+  if (cleaned) {
+    currentMap[p] = cleaned;
+  } else {
+    delete currentMap[p];
+  }
+
+  try {
+    await config.update("providerModels", currentMap, vscode.ConfigurationTarget.Global);
+  } catch (e) {}
+
+  try {
+    await telemetryContext?.globalState?.update("smartCommit.providerModels", currentMap);
+  } catch (e) {}
+
+  // Clear legacy global single-model override so switching providers never leaks the wrong model
+  try {
+    const legacyInspected = config.inspect("model");
+    if (legacyInspected?.globalValue) {
+      await config.update("model", undefined, vscode.ConfigurationTarget.Global);
+    }
+  } catch (e) {}
+
+  if (globalNotifyAllViews) {
+    globalNotifyAllViews();
+  }
+}
+
+async function fetchVsCodeLmModelsLive() {
+  try {
+    if (!vscode.lm || typeof vscode.lm.selectChatModels !== "function") {
+      return [];
+    }
+    const models = await vscode.lm.selectChatModels({});
+    if (!Array.isArray(models)) return [];
+    return models.map((m) => ({
+      id: m.id || m.family || m.name,
+      label: m.name || m.id || m.family,
+      description: [m.vendor, m.family].filter(Boolean).join(" • ") || "IDE Language Model",
+      isLive: true,
+    }));
+  } catch (e) {
+    return [];
+  }
+}
+
+async function promptSelectModelForProvider(provider, { forceRefresh = false } = {}) {
+  const p = provider || getSetting("provider") || "gemini";
+  const providerLabel = getProviderDisplayName(p);
+  const currentModel = getSelectedModelForProvider(p);
+
+  const buildPickerItems = (liveModels = [], isLoading = false) => {
+    const merged = mergeCuratedAndLiveModels(p, liveModels, currentModel);
+    const items = [];
+
+    if (p === "vscode-lm") {
+      const isAuto = !currentModel;
+      items.push({
+        label: `${isAuto ? "$(check) " : "$(sparkle) "}Auto (Fastest Available IDE Model)`,
+        description: isAuto ? "(Active)" : "Automatically picks the best fast IDE model",
+        modelId: "",
+        modelLabel: "Auto",
+      });
+    }
+
+    const isLocalOrIde = p === "ollama" || p === "vscode-lm" || p === "custom";
+    const primaryModels = isLocalOrIde
+      ? merged.filter((m) => m.isLive || m.isActive)
+      : merged.filter((m) => m.isCurated || m.isActive);
+    const secondaryModels = isLocalOrIde
+      ? merged.filter((m) => !m.isLive && !m.isActive)
+      : merged.filter((m) => !m.isCurated && !m.isActive);
+
+    const toQuickPickItem = (m) => ({
+      label: `${m.isActive ? "$(check) " : "$(sparkle) "}${m.label}`,
+      description: m.isActive ? `${m.id} • Active` : m.id,
+      detail: m.description || undefined,
+      modelId: m.id,
+      modelLabel: m.label,
+    });
+
+    if (primaryModels.length > 0) {
+      items.push({
+        label: isLocalOrIde ? "Installed / Live Models" : "Recommended Models",
+        kind: vscode.QuickPickItemKind.Separator,
+      });
+      primaryModels.forEach((m) => items.push(toQuickPickItem(m)));
+    }
+
+    if (secondaryModels.length > 0) {
+      items.push({
+        label: isLocalOrIde
+          ? `Suggested Models (${secondaryModels.length})`
+          : `More Live Models from ${providerLabel} (${secondaryModels.length})`,
+        kind: vscode.QuickPickItemKind.Separator,
+      });
+      secondaryModels.forEach((m) => items.push(toQuickPickItem(m)));
+    }
+
+    items.push({
+      label: "Actions",
+      kind: vscode.QuickPickItemKind.Separator,
+    });
+
+    items.push({
+      label: "$(edit) Enter custom model ID...",
+      description: `Type any ${providerLabel} model ID`,
+      isCustom: true,
+    });
+
+    if (!isLoading) {
+      items.push({
+        label: "$(refresh) Refresh live models from provider",
+        description: `Query ${providerLabel} API for latest available models`,
+        isRefresh: true,
+      });
+    }
+
+    return items;
+  };
+
+  return await new Promise((resolve) => {
+    const qp = vscode.window.createQuickPick();
+    let settled = false;
+    let disposed = false;
+
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      disposed = true;
+      qp.dispose();
+      resolve(val);
+    };
+
+    qp.title = `Smart Git: Select Model for ${providerLabel}`;
+    qp.placeholder = currentModel
+      ? `Current model: ${currentModel} — Pick a model or type to filter...`
+      : `Pick a model for ${providerLabel} or type to filter...`;
+    qp.matchOnDescription = true;
+    qp.matchOnDetail = true;
+    qp.busy = true;
+    qp.items = buildPickerItems([], true);
+    qp.show();
+
+    // Fetch live models in background so picker opens instantaneously with zero lag
+    (async () => {
+      let liveModels = [];
+      try {
+        if (p === "vscode-lm") {
+          liveModels = await fetchVsCodeLmModelsLive();
+        } else {
+          const apiKey = SECRET_PROVIDERS[p] ? await getStoredApiKey(p) : "";
+          liveModels = await fetchLiveModelsForProvider(p, {
+            apiKey,
+            ollamaEndpoint: getSetting("ollamaEndpoint") || "http://localhost:11434",
+            customBaseUrl: getSetting("customBaseUrl") || "",
+            forceRefresh,
+          });
+        }
+      } catch (e) {
+        liveModels = [];
+      }
+
+      if (!disposed) {
+        qp.busy = false;
+        qp.items = buildPickerItems(liveModels, false);
+        qp.placeholder =
+          liveModels.length > 0
+            ? `Loaded ${liveModels.length} live model(s) • Active: ${currentModel || "Auto"}`
+            : `Active: ${currentModel || "Auto"} — Pick a model or enter a custom model ID`;
+      }
+    })();
+
+    qp.onDidAccept(async () => {
+      const picked = qp.selectedItems[0];
+      if (!picked) return;
+
+      if (picked.isRefresh) {
+        clearLiveModelCache(p);
+        finish("__refresh__");
+        return;
+      }
+
+      if (picked.isCustom) {
+        disposed = true;
+        qp.hide();
+        const entered = await vscode.window.showInputBox({
+          title: `Smart Git: Custom Model ID for ${providerLabel}`,
+          prompt: `Enter the exact model ID supported by ${providerLabel} (will be remembered for ${providerLabel})`,
+          value: currentModel || "",
+          placeHolder:
+            p === "openai"
+              ? "e.g. gpt-4.1, gpt-4.1-mini, o4-mini"
+              : p === "gemini"
+                ? "e.g. gemini-3.8-flash, gemini-4-argon"
+                : p === "claude"
+                  ? "e.g. claude-sonnet-5-5, claude-haiku-5-5"
+                  : p === "ollama"
+                    ? "e.g. qwen2.5-coder:7b, llama3.2"
+                    : "e.g. model-name",
+          ignoreFocusOut: true,
+        });
+        if (entered === undefined) {
+          finish(null);
+          return;
+        }
+        const trimmed = entered.trim();
+        if (!trimmed && p !== "vscode-lm") {
+          finish(null);
+          return;
+        }
+        await saveSelectedModelForProvider(p, trimmed);
+        sendTelemetryEvent("feature_used", { feature: "select_model", provider: p });
+        vscode.window.showInformationMessage(
+          `Smart Git: Saved "${trimmed || "Auto"}" as your ${providerLabel} model.`,
+        );
+        finish(trimmed);
+        return;
+      }
+
+      await saveSelectedModelForProvider(p, picked.modelId);
+      sendTelemetryEvent("feature_used", { feature: "select_model", provider: p });
+      vscode.window.showInformationMessage(
+        `Smart Git: ${providerLabel} model set to "${picked.modelLabel || picked.modelId || "Auto"}" (remembered).`,
+      );
+      finish(picked.modelId);
+    });
+
+    qp.onDidHide(() => {
+      if (!settled) {
+        finish(null);
+      }
+    });
+  }).then((res) => {
+    if (res === "__refresh__") {
+      return promptSelectModelForProvider(p, { forceRefresh: true });
+    }
+    return res;
+  });
+}
+
 async function resolveProviderContext() {
   let provider = getSetting("provider") || "gemini";
-  const modelOverride = String(getSetting("model") || "").trim();
+  const modelOverride = getSelectedModelForProvider(provider);
 
   if (provider === "ollama") {
     return { provider, apiKey: "local-ollama", modelOverride };
@@ -1148,7 +1520,11 @@ async function resolveProviderContext() {
         .getConfiguration("smartCommit")
         .update("provider", "vscode-lm", vscode.ConfigurationTarget.Global);
       if (globalNotifyAllViews) globalNotifyAllViews();
-      return { provider: "vscode-lm", apiKey: "vscode-lm", modelOverride };
+      return {
+        provider: "vscode-lm",
+        apiKey: "vscode-lm",
+        modelOverride: getSelectedModelForProvider("vscode-lm"),
+      };
     }
 
     if (choice === getKeyAction && meta.keyUrl) {
@@ -2281,6 +2657,11 @@ function activate(context) {
             command: "smartCommit.manageApiKeys",
           },
           {
+            label: "$(sparkle) Select AI Model",
+            description: "Choose and remember the active model for your AI provider",
+            command: "smartCommit.selectModel",
+          },
+          {
             label: "$(gear) Extension Settings",
             description: "Configure AI provider, commit language, exclusions & prompts",
             command: "workbench.action.openSettings",
@@ -3081,61 +3462,52 @@ Write a comprehensive branch comparison and architecture report:`;
     },
   );
 
-  // 9. Command: Select AI Provider
+  // 9. Command: Select AI Provider (followed seamlessly by its model picker)
   const disposableSelectProvider = vscode.commands.registerCommand(
     "smartCommit.selectProvider",
     async () => {
       const currentProvider = getSetting("provider") || "gemini";
+      const currentModel = getSelectedModelForProvider(currentProvider) || "Auto";
+      const currentProviderName = getProviderDisplayName(currentProvider);
+
+      const providerDefs = [
+        { icon: "$(sparkle)", name: "Google Gemini", hint: "Free tier via Google AI Studio", value: "gemini" },
+        { icon: "$(copilot)", name: "Built-in IDE AI (Copilot)", hint: "Zero API key — active VS Code LM", value: "vscode-lm" },
+        { icon: "$(zap)", name: "Groq", hint: "Free tier — ultra-fast LPU inference", value: "groq" },
+        { icon: "$(server)", name: "Ollama", hint: "100% Free & Offline local models", value: "ollama" },
+        { icon: "$(comment-discussion)", name: "Anthropic Claude", hint: "Claude Haiku / Sonnet / Opus", value: "claude" },
+        { icon: "$(hubot)", name: "OpenAI", hint: "GPT-4.1, GPT-4o, GPT-6 & o-series", value: "openai" },
+        { icon: "$(globe)", name: "OpenRouter", hint: "200+ models via one API key", value: "openrouter" },
+        { icon: "$(circuit-board)", name: "DeepSeek", hint: "Low-cost coding & reasoning models", value: "deepseek" },
+        { icon: "$(rocket)", name: "Grok (xAI)", hint: "Fast & flagship Grok models", value: "grok" },
+        { icon: "$(plug)", name: "Custom OpenAI-Compatible", hint: "LM Studio, Azure, vLLM, LiteLLM", value: "custom" },
+      ];
+
       const items = [
         {
-          label: "$(sparkle) Google Gemini",
-          description: "Free tier available via Google AI Studio (gemini-3.8-flash)",
-          value: "gemini",
+          label: `$(sparkle) Change Model for ${currentProviderName}...`,
+          description: `Active: ${currentModel}`,
+          detail: "Pick from recommended or live models (saved per provider)",
+          value: "__select_model__",
         },
         {
-          label: "$(copilot) Built-in IDE AI (Copilot)",
-          description: "Zero API key — reuses active VS Code Language Model (VS Code 1.90+)",
-          value: "vscode-lm",
+          label: "AI Providers",
+          kind: vscode.QuickPickItemKind.Separator,
         },
+        ...providerDefs.map((p) => {
+          const isActive = p.value === currentProvider;
+          const savedModel = getSelectedModelForProvider(p.value) || "Auto";
+          return {
+            label: `${isActive ? "$(check)" : p.icon} ${p.name}`,
+            description: `Model: ${savedModel}${isActive ? " • Active" : ""}`,
+            detail: p.hint,
+            value: p.value,
+            providerName: p.name,
+          };
+        }),
         {
-          label: "$(zap) Groq",
-          description: "Free tier available — ultra-fast LPU inference (llama-3.3-70b)",
-          value: "groq",
-        },
-        {
-          label: "$(server) Ollama",
-          description: "100% Free & Offline (Local, zero API key)",
-          value: "ollama",
-        },
-        {
-          label: "$(comment-discussion) Anthropic Claude",
-          description: "Fast & accurate Claude Haiku 5.5",
-          value: "claude",
-        },
-        {
-          label: "$(hubot) OpenAI",
-          description: "Standard GPT-4o-mini / GPT-4o",
-          value: "openai",
-        },
-        {
-          label: "$(globe) OpenRouter",
-          description: "Access 200+ models through a single API key",
-          value: "openrouter",
-        },
-        {
-          label: "$(circuit-board) DeepSeek",
-          description: "Low-cost coding model (deepseek-chat)",
-          value: "deepseek",
-        },
-        {
-          label: "$(rocket) Grok (xAI)",
-          description: "Fast non-reasoning Grok 4.20 by xAI",
-          value: "grok",
-        },
-        {
-          label: "$(plug) Custom OpenAI-Compatible",
-          description: "LM Studio, Azure OpenAI, vLLM, LiteLLM, or private proxy",
-          value: "custom",
+          label: "Security",
+          kind: vscode.QuickPickItemKind.Separator,
         },
         {
           label: "$(key) Manage Encrypted API Keys...",
@@ -3146,10 +3518,17 @@ Write a comprehensive branch comparison and architecture report:`;
 
       const selected = await vscode.window.showQuickPick(items, {
         title: "Smart Git: Select Active AI Provider",
-        placeHolder: `Current provider: ${currentProvider}`,
+        placeHolder: `Active: ${currentProviderName} (${currentModel}) — Pick a provider to switch & choose its model`,
+        matchOnDescription: true,
+        matchOnDetail: true,
       });
 
       if (!selected) return;
+
+      if (selected.value === "__select_model__") {
+        await promptSelectModelForProvider(currentProvider);
+        return;
+      }
 
       if (selected.value === "__manage_keys__") {
         await vscode.commands.executeCommand("smartCommit.manageApiKeys");
@@ -3167,10 +3546,25 @@ Write a comprehensive branch comparison and architecture report:`;
         feature: "switch_provider",
         provider: selected.value,
       });
-      vscode.window.showInformationMessage(
-        `Smart Git: Switched AI provider to ${selected.label.replace(/\$\([^)]+\)\s*/, "")}`,
-      );
       notifyAllViews();
+
+      // Immediately offer that provider's models (with its remembered model pinned at top)
+      const chosenModel = await promptSelectModelForProvider(selected.value);
+      if (chosenModel === null) {
+        const activeModel = getSelectedModelForProvider(selected.value) || "Auto";
+        vscode.window.showInformationMessage(
+          `Smart Git: Switched to ${selected.providerName} (using remembered model: ${activeModel}).`,
+        );
+      }
+    },
+  );
+
+  // 9a. Command: Select AI Model for active provider
+  const disposableSelectModel = vscode.commands.registerCommand(
+    "smartCommit.selectModel",
+    async () => {
+      const currentProvider = getSetting("provider") || "gemini";
+      await promptSelectModelForProvider(currentProvider);
     },
   );
 
@@ -4079,6 +4473,7 @@ Write a comprehensive branch comparison and architecture report:`;
     disposableGeneratePR,
     disposableCompare,
     disposableSelectProvider,
+    disposableSelectModel,
     disposableManageApiKeys,
     disposableSelectRepo,
     disposableCommitOnly,
@@ -4364,6 +4759,9 @@ class SmartGitViewProvider {
         case "selectProvider":
           vscode.commands.executeCommand("smartCommit.selectProvider");
           break;
+        case "selectModel":
+          vscode.commands.executeCommand("smartCommit.selectModel");
+          break;
         case "manageApiKeys":
           vscode.commands.executeCommand("smartCommit.manageApiKeys");
           break;
@@ -4615,17 +5013,20 @@ class SmartGitViewProvider {
     } catch (e) {}
 
     const providerLabels = {
-      gemini: "Gemini (Free)",
-      "vscode-lm": "IDE AI (Copilot)",
-      groq: "Groq (Free)",
-      ollama: "Ollama (Offline)",
+      gemini: "Gemini",
+      "vscode-lm": "IDE AI",
+      groq: "Groq",
+      ollama: "Ollama",
       claude: "Claude",
       openai: "OpenAI",
       openrouter: "OpenRouter",
       deepseek: "DeepSeek",
-      grok: "Grok (xAI)",
-      custom: "Custom AI",
+      grok: "Grok",
+      custom: "Custom",
     };
+
+    const activeModel = getSelectedModelForProvider(provider);
+    const activeModelShort = formatShortModelLabel(provider, activeModel);
 
     if (this._onChangesCount) {
       this._onChangesCount(files.length, repoName);
@@ -4634,6 +5035,9 @@ class SmartGitViewProvider {
     this._view.webview.postMessage({
       type: "update",
       provider: providerLabels[provider] || provider,
+      providerFull: getProviderDisplayName(provider),
+      model: activeModel || "Auto",
+      modelShort: activeModelShort,
       isFast,
       repoName,
       repoCount,
@@ -4712,8 +5116,9 @@ class SmartGitViewProvider {
     .brand-group {
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 6px;
       min-width: 0;
+      flex: 1;
     }
     .brand-icon {
       width: 22px;
@@ -4730,13 +5135,68 @@ class SmartGitViewProvider {
       transform: translateY(-1px) scale(1.04);
       box-shadow: 0 4px 10px rgba(0, 0, 0, 0.22);
     }
+    .ai-capsule {
+      display: inline-flex;
+      align-items: center;
+      border-radius: 99px;
+      background: var(--sg-surface-elevated);
+      border: 1px solid var(--vscode-contrastBorder, var(--sg-border-subtle));
+      overflow: hidden;
+      min-width: 0;
+      max-width: 100%;
+      transition: border-color var(--sg-transition), box-shadow var(--sg-transition);
+    }
+    .ai-capsule:hover {
+      border-color: var(--sg-border-hover);
+    }
+    .ai-seg {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px 7px;
+      font-size: 11px;
+      line-height: 1;
+      color: var(--vscode-foreground);
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      transition: background var(--sg-transition), color var(--sg-transition);
+    }
+    .ai-seg:hover {
+      background: var(--vscode-list-hoverBackground);
+    }
+    .ai-seg-provider {
+      flex-shrink: 0;
+      padding-left: 8px;
+    }
+    .ai-seg-model {
+      min-width: 0;
+      color: var(--sg-muted);
+      padding-right: 8px;
+    }
+    .ai-seg-model:hover {
+      color: var(--vscode-textLink-foreground);
+    }
+    .ai-seg-divider {
+      width: 1px;
+      height: 13px;
+      background: var(--sg-border-subtle);
+      flex-shrink: 0;
+    }
+    .model-value {
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 10px;
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     .pill {
       display: inline-flex;
       align-items: center;
       gap: 5px;
       font-size: 11px;
       line-height: 1;
-      padding: 5px 9px;
+      padding: 5px 8px;
       border-radius: 99px;
       background: var(--sg-surface-elevated);
       color: var(--vscode-foreground);
@@ -4744,8 +5204,7 @@ class SmartGitViewProvider {
       border: 1px solid var(--vscode-contrastBorder, var(--sg-border-subtle));
       transition: background var(--sg-transition), border-color var(--sg-transition), transform var(--sg-transition), box-shadow var(--sg-transition);
       white-space: nowrap;
-      max-width: 100%;
-      overflow: hidden;
+      flex-shrink: 0;
     }
     .pill:hover {
       background: var(--vscode-list-hoverBackground);
@@ -5522,11 +5981,17 @@ class SmartGitViewProvider {
   <div class="header-bar">
     <div class="brand-group">
       ${iconUri ? `<img src="${iconUri}" class="brand-icon" id="brandIcon" alt="Logo" title="Smart Commit Generator AI — Click for Quick Menu" />` : ""}
-      <div class="pill" id="providerPill" title="Click to switch active AI engine">
-        <span class="pill-dot"></span>
-        <span class="pill-label">AI</span>
-        <span class="pill-value" id="providerText">Gemini (Free)</span>
-        <svg class="pill-chevron" width="10" height="10" viewBox="0 0 16 16" fill="currentColor"><path d="M4.427 6.427l3.396 3.396a.25.25 0 0 0 .354 0l3.396-3.396A.25.25 0 0 0 11.396 6H4.604a.25.25 0 0 0-.177.427z"/></svg>
+      <div class="ai-capsule">
+        <div class="ai-seg ai-seg-provider" id="providerPill" title="Click to switch active AI provider">
+          <span class="pill-dot"></span>
+          <span class="pill-value" id="providerText">Gemini</span>
+          <svg class="pill-chevron" width="9" height="9" viewBox="0 0 16 16" fill="currentColor"><path d="M4.427 6.427l3.396 3.396a.25.25 0 0 0 .354 0l3.396-3.396A.25.25 0 0 0 11.396 6H4.604a.25.25 0 0 0-.177.427z"/></svg>
+        </div>
+        <span class="ai-seg-divider"></span>
+        <div class="ai-seg ai-seg-model" id="modelPill" title="Click to choose AI model (remembered per provider)">
+          <span class="model-value" id="modelText">gemini-3.8-flash</span>
+          <svg class="pill-chevron" width="9" height="9" viewBox="0 0 16 16" fill="currentColor"><path d="M4.427 6.427l3.396 3.396a.25.25 0 0 0 .354 0l3.396-3.396A.25.25 0 0 0 11.396 6H4.604a.25.25 0 0 0-.177.427z"/></svg>
+        </div>
       </div>
     </div>
     <div class="pill pill-safe" id="modePill" title="Click to toggle Safe / Fast Mode">
@@ -5777,6 +6242,12 @@ class SmartGitViewProvider {
     document.getElementById('providerPill').addEventListener('click', () => {
       vscode.postMessage({ command: 'selectProvider' });
     });
+    const modelPill = document.getElementById('modelPill');
+    if (modelPill) {
+      modelPill.addEventListener('click', () => {
+        vscode.postMessage({ command: 'selectModel' });
+      });
+    }
     document.getElementById('modePill').addEventListener('click', () => {
       vscode.postMessage({ command: 'toggleFastMode' });
     });
@@ -6152,6 +6623,18 @@ class SmartGitViewProvider {
       const msg = event.data;
       if (msg.type === 'update') {
         document.getElementById('providerText').textContent = msg.provider || 'AI';
+        const providerPillEl = document.getElementById('providerPill');
+        if (providerPillEl && msg.providerFull) {
+          providerPillEl.title = 'Active AI Provider: ' + msg.providerFull + ' — Click to switch provider';
+        }
+        const modelTextEl = document.getElementById('modelText');
+        const modelPillEl = document.getElementById('modelPill');
+        if (modelTextEl && msg.modelShort) {
+          modelTextEl.textContent = msg.modelShort;
+        }
+        if (modelPillEl && msg.model) {
+          modelPillEl.title = 'Active Model: ' + msg.model + ' — Click to select model (remembered per provider)';
+        }
         const modePill = document.getElementById('modePill');
         const modeIcon = document.getElementById('modeIcon');
         const modeText = document.getElementById('modeText');

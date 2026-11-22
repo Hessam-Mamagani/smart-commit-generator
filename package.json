@@ -2,7 +2,7 @@
   "name": "smart-commit-generator-ai",
   "displayName": "Smart Commit Generator AI",
   "description": "AI Git commit message generator, 1-click push, PR generator & safe branch sync. Supports Built-in IDE AI (Copilot), Free Gemini, Groq, Claude, OpenAI, OpenRouter, DeepSeek, Grok, Ollama & custom endpoints.",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "publisher": "Hessam-Mamagani",
   "author": {
     "name": "Hessam Barasm Mamagani",
@@ -97,6 +97,11 @@
         "command": "smartCommit.selectProvider",
         "title": "Smart Git: Select Active AI Provider",
         "icon": "$(gear)"
+      },
+      {
+        "command": "smartCommit.selectModel",
+        "title": "Smart Git: Select AI Model",
+        "icon": "$(sparkle)"
       },
       {
         "command": "smartCommit.manageApiKeys",
@@ -328,7 +333,15 @@
         "smartCommit.model": {
           "type": "string",
           "default": "",
-          "description": "Optional model override (leave blank to use provider defaults: gemini-3.8-flash, llama-3.3-70b-versatile, llama3.2, claude-haiku-5-5, gpt-4o-mini, openai/gpt-4o-mini, deepseek-chat, or grok-4.20-0309-non-reasoning)."
+          "description": "Optional fallback model override when no per-provider model is saved in smartCommit.providerModels (leave blank to use each provider's selected/default model)."
+        },
+        "smartCommit.providerModels": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Remembered AI model per provider (e.g., { \"openai\": \"gpt-4.1\", \"gemini\": \"gemini-3.8-flash\" }). Automatically updated when you pick a model via 'Smart Git: Select AI Model'."
         },
         "smartCommit.ollamaEndpoint": {
           "type": "string",

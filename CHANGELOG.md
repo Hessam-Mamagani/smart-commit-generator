@@ -2,6 +2,19 @@
 
 All notable changes to the "Smart Commit Generator AI" extension will be documented in this file.
 
+## [1.7.0] - 2026-11-22
+
+### Added
+- **Per-Provider Model Selector & Live Discovery (`Smart Git: Select AI Model`)**: Pick from curated recommended models or live models fetched directly from each AI provider (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, `gemini-3.8-flash`, `claude-sonnet-5-5`, local Ollama `/api/tags`, Built-in IDE `vscode.lm`, OpenRouter 200+ models, Groq, DeepSeek, Grok, and Custom OpenAI-compatible endpoints), or enter any custom model ID.
+- **Persistent Per-Provider Model Memory (`smartCommit.providerModels`)**: Each provider independently remembers its chosen model so switching between providers (e.g., OpenAI `gpt-4.1` -> Gemini `gemini-3.8-flash` -> back to OpenAI) automatically restores your preferred model.
+- **Split AI Cockpit Header Pill**: Unified `[Provider | Model]` capsule in the sidebar header lets you see your active provider and model at a glance and switch either in 1 click.
+
+### Improved
+- **Next-Gen & Reasoning Model Compatibility**: Automatically adapts `max_completion_tokens`, token headroom, and temperature parameters for OpenAI `o`-series / `gpt-5+` / `gpt-6+` and reasoning models (with automatic 400 fallback retry).
+- **Documentation**: Updated `README.md` with full documentation for per-provider model selection, Smart Structural JSON Diff, 2-Pass AI Chunking, Pre-Commit Safety Guard, 1-click `.gitignore`, and Reveal in File Explorer.
+
+---
+
 ## [1.6.0] - 2026-11-22
 
 ### Added
