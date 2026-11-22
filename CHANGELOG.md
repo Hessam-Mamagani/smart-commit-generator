@@ -2,6 +2,23 @@
 
 All notable changes to the "Smart Commit Generator AI" extension will be documented in this file.
 
+## [1.6.0] - 2026-11-22
+
+### Added
+- **Smart Structural JSON Diff Engine**: Automatically detects large (>128 KB) or minified single-line JSON files (such as Graphify `graph.json`, OpenAPI specs, i18n bundles, or config dumps) and computes an in-memory structural diff by keys, item IDs, and graph edges instead of raw line-based diffs — keeping changes 100% trackable without hitting buffer limits or crowding out real source code.
+- **Automatic 2-Pass AI Chunking (Map-Reduce) & Fair Per-File Budgeting**: Prioritizes source files and allocates provider-aware diff budgets. For massive multi-file commits that exceed single-pass budgets, automatically summarizes diff batches with live progress updates and synthesizes a complete commit message, PR description, or branch report (with graceful fair-budget fallback on rate limits).
+- **Pre-Commit Safety Guard (`smartCommit.preCommitGuard` & `smartCommit.largeFileWarningMb`)**: Instantly scans pending changes before commit/push for `.env` files, private keys, leaked secrets in code diffs, oversized newly added blobs, and build/cache artifacts, offering 1-click **Add to `.gitignore` & Continue** or per-file review with workspace allowlisting.
+- **1-Click Add to `.gitignore` (File, Folder, Extension, or Custom Pattern)**: Available from every file row in the sidebar, the VS Code Explorer right-click menu (single or multi-select), Quick Menu, and Command Palette — safely untracks staged files (`git rm --cached`) while keeping them intact on disk.
+- **Reveal in File Explorer / Finder**: Added a 1-click **Reveal in File Explorer** action (`revealFileInOS`) on every changed file row in the sidebar.
+
+### Improved
+- **Modernized Cockpit Sidebar UI**: Redesigned the sidebar webview with a unified commit composer card (including live 72-character header length indicator and quick Copy/Clear links), beveled action buttons with keyboard shortcut chips, sleek safety guard banner and per-file risk pills, hover-reveal file action dock, and refined status dock — 100% native across Dark, Light, and High Contrast themes.
+
+### Fixed
+- **Large Staged Diff Buffer Crash**: Replaced unfiltered `git diff --cached` presence checks with lightweight `git diff --cached --name-only` across Commit & Push and Commit Only flows, and guarded pre-flight/security regex scanners against ultra-long minified lines.
+
+---
+
 ## [1.5.3] - 2026-11-21
 
 ### Added

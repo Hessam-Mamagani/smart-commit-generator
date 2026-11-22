@@ -2,7 +2,7 @@
   "name": "smart-commit-generator-ai",
   "displayName": "Smart Commit Generator AI",
   "description": "AI Git commit message generator, 1-click push, PR generator & safe branch sync. Supports Built-in IDE AI (Copilot), Free Gemini, Groq, Claude, OpenAI, OpenRouter, DeepSeek, Grok, Ollama & custom endpoints.",
-  "version": "1.5.3",
+  "version": "1.6.0",
   "publisher": "Hessam-Mamagani",
   "author": {
     "name": "Hessam Barasm Mamagani",
@@ -167,6 +167,16 @@
         "command": "smartCommit.pushCommits",
         "title": "Smart Git: Push Commits to Remote",
         "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "smartCommit.addToGitignore",
+        "title": "Smart Git: Add to .gitignore",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "smartCommit.reviewRiskyFiles",
+        "title": "Smart Git: Review Risky / Ignorable Files",
+        "icon": "$(shield)"
       }
     ],
     "keybindings": [
@@ -275,6 +285,12 @@
           "command": "smartCommit.disableFastMode",
           "when": "false"
         }
+      ],
+      "explorer/context": [
+        {
+          "command": "smartCommit.addToGitignore",
+          "group": "7_modification@1"
+        }
       ]
     },
     "configuration": {
@@ -375,6 +391,17 @@
           "type": "boolean",
           "default": true,
           "description": "Ask for confirmation before automatically pushing to the remote repository."
+        },
+        "smartCommit.preCommitGuard": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically warn before committing secrets, .env files, large blobs, or generated artifacts, with 1-click Add to .gitignore."
+        },
+        "smartCommit.largeFileWarningMb": {
+          "type": "number",
+          "default": 2,
+          "minimum": 0,
+          "description": "Warn before committing newly added files larger than this size in MB (set 0 to disable large-file warnings)."
         },
         "smartCommit.baseBranch": {
           "type": "string",

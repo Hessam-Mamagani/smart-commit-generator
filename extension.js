@@ -5,6 +5,20 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const {
+  collectSmartDiff,
+  collectUntrackedSmartDiff,
+  getProviderPromptBudget,
+  buildSmartHeader,
+  buildFairBudgetDiff,
+  buildDiffChunks,
+} = require("./smartDiff");
+const {
+  analyzeFilesForGitHygiene,
+  buildIgnoreOptionsForPath,
+  addEntriesToGitignore,
+  untrackIgnoredPaths,
+} = require("./gitGuard");
 
 // Privacy-first anonymous telemetry (zero PII, zero code/diffs/keys; respects IDE & extension opt-out).
 // To activate live analytics: paste your free write-only PostHog project token (phc_...) OR set customEndpoint.
@@ -296,6 +310,15 @@ High-level summary of the development scope, goals, and differences between thes
 
 Output strictly formatted GitHub Markdown.`;
 
+const CHUNK_SUMMARY_SYSTEM_PROMPT = `You are a senior software engineer analyzing one batch of a large Git diff.
+Summarize every meaningful change in this batch into concise, factual bullet points so a final pass can synthesize an accurate commit message, PR description, or architecture report.
+
+Rules:
+1. Preserve exact file names, component/function names, bug fixes, structured JSON/config updates, and breaking changes.
+2. Be strictly factual — never invent or guess changes not shown in the diff.
+3. Group closely related edits concisely (max 10 short bullets).
+4. Output ONLY plain bullet points starting with "- ".`;
+
 let globalNotifyAllViews = null;
 let extensionSecrets = null;
 let isMigratingLegacyKeys = false;
@@ -334,15 +357,18 @@ function buildPrSystemPrompt() {
   return prompt;
 }
 
-function runGit(args, cwd) {
+function runGit(args, cwd, options = {}) {
+  const maxBuffer = options.maxBuffer || 10 * 1024 * 1024;
   return new Promise((resolve, reject) => {
     execFile(
       "git",
       args,
-      { cwd, maxBuffer: 10 * 1024 * 1024 },
+      { cwd, maxBuffer },
       (err, stdout, stderr) => {
         if (err) {
-          return reject(new Error(stderr?.trim() || err.message));
+          const wrapped = new Error(stderr?.trim() || err.message);
+          if (err.code) wrapped.code = err.code;
+          return reject(wrapped);
         }
         resolve(stdout);
       },
@@ -350,9 +376,18 @@ function runGit(args, cwd) {
   });
 }
 
-function getDiffExcludeArgs() {
+async function hasStagedChanges(cwd) {
+  const stagedFiles = await runGit(["diff", "--cached", "--name-only"], cwd);
+  return Boolean(stagedFiles.trim());
+}
+
+function getExcludePatterns() {
   const configured = getSetting("excludeFromDiff");
-  const patterns = Array.isArray(configured) ? configured : DEFAULT_DIFF_EXCLUDES;
+  return Array.isArray(configured) ? configured : DEFAULT_DIFF_EXCLUDES;
+}
+
+function getDiffExcludeArgs() {
+  const patterns = getExcludePatterns();
   const specs = new Set();
 
   for (const raw of patterns) {
@@ -376,6 +411,9 @@ async function runGitDiffFiltered(baseArgs, cwd) {
   try {
     return await runGit([...baseArgs, ...excludeArgs], cwd);
   } catch (e) {
+    if (e && e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      throw e;
+    }
     // Fallback for older Git binaries that may reject glob pathspec magic
     return await runGit(baseArgs, cwd);
   }
@@ -389,7 +427,7 @@ function getTargetRepository(arg) {
   const api = gitExtension.exports?.getAPI?.(1);
   if (!api || !api.repositories || api.repositories.length === 0) return null;
 
-  // 1. Explicit argument from command or caller
+  // 1. Explicit argument from command, SCM view, or Explorer context menu (vscode.Uri)
   if (arg) {
     const uri = arg.rootUri || (arg.repository && arg.repository.rootUri);
     if (uri) {
@@ -399,6 +437,23 @@ function getTargetRepository(arg) {
       if (match) {
         currentTargetRepoUri = match.rootUri.fsPath;
         return match;
+      }
+    } else if (arg.fsPath) {
+      const argPathLower = arg.fsPath.toLowerCase();
+      // Match longest owning repo root first (supports nested repos/submodules cleanly)
+      const owningRepos = api.repositories
+        .filter((r) => {
+          const rootLower = r.rootUri.fsPath.toLowerCase();
+          return (
+            argPathLower === rootLower ||
+            argPathLower.startsWith(rootLower + path.sep) ||
+            argPathLower.startsWith(rootLower + "/")
+          );
+        })
+        .sort((a, b) => b.rootUri.fsPath.length - a.rootUri.fsPath.length);
+      if (owningRepos.length > 0) {
+        currentTargetRepoUri = owningRepos[0].rootUri.fsPath;
+        return owningRepos[0];
       }
     }
   }
@@ -1144,36 +1199,126 @@ async function resolveProviderContext() {
   return { provider, apiKey, modelOverride };
 }
 
-async function buildDiffContent(cwd, autoStage = false) {
-  let stagedStat = await runGit(["diff", "--cached", "--stat"], cwd);
+async function buildSmartWorkingDiff(cwd, autoStage = false) {
+  const excludePatterns = getExcludePatterns();
 
-  if (!stagedStat.trim() && autoStage) {
+  let smartDiff = await collectSmartDiff({
+    cwd,
+    mode: "staged",
+    runGit,
+    excludePatterns,
+  });
+
+  if (!smartDiff && autoStage) {
     await runGit(["add", "-A"], cwd);
-    stagedStat = await runGit(["diff", "--cached", "--stat"], cwd);
+    smartDiff = await collectSmartDiff({
+      cwd,
+      mode: "staged",
+      runGit,
+      excludePatterns,
+    });
   }
 
-  if (stagedStat.trim()) {
-    const stagedDiff = await runGitDiffFiltered(["diff", "--cached"], cwd);
-    if (stagedDiff.trim()) {
-      return `STAGED CHANGES SUMMARY:\n${stagedStat}\n\nSTAGED DIFF:\n${stagedDiff}`;
+  if (smartDiff) {
+    return smartDiff;
+  }
+
+  const unstagedDiff = await collectSmartDiff({
+    cwd,
+    mode: "unstaged",
+    runGit,
+    excludePatterns,
+  });
+  if (unstagedDiff) {
+    return unstagedDiff;
+  }
+
+  return await collectUntrackedSmartDiff({
+    cwd,
+    runGit,
+    excludePatterns,
+  });
+}
+
+async function prepareAiDiffContext(smartDiff, ctx, progress = null) {
+  if (!smartDiff) return { diffText: "", usedMultiPass: false };
+
+  const singlePassBudget = getProviderPromptBudget(ctx.provider);
+  if (
+    smartDiff.excludedOnly ||
+    !smartDiff.activeFiles ||
+    smartDiff.activeFiles.length === 0 ||
+    smartDiff.totalChars <= singlePassBudget
+  ) {
+    return {
+      diffText: buildFairBudgetDiff(smartDiff, singlePassBudget),
+      usedMultiPass: false,
+    };
+  }
+
+  const chunkBudget = Math.max(12000, Math.floor(singlePassBudget * 0.72));
+  const chunks = buildDiffChunks(smartDiff, chunkBudget, 6);
+  if (chunks.length <= 1) {
+    return {
+      diffText: buildFairBudgetDiff(smartDiff, singlePassBudget),
+      usedMultiPass: false,
+    };
+  }
+
+  try {
+    const chunkSummaries = new Array(chunks.length);
+    let completed = 0;
+    const concurrency = ctx.provider === "ollama" ? 1 : 2;
+    let nextIndex = 0;
+
+    const worker = async () => {
+      while (nextIndex < chunks.length) {
+        const idx = nextIndex++;
+        const chunk = chunks[idx];
+        if (progress) {
+          progress.report({
+            message: `Analyzing large diff (part ${idx + 1}/${chunks.length})...`,
+          });
+        }
+        const chunkPrompt = `Batch ${idx + 1} of ${chunks.length} — Files in this batch: ${chunk.files.join(", ")}\n\n${chunk.content}`;
+        const summary = await executeAiCompletion(
+          ctx.provider,
+          ctx.apiKey,
+          ctx.modelOverride,
+          chunkPrompt,
+          CHUNK_SUMMARY_SYSTEM_PROMPT,
+          500,
+        );
+        chunkSummaries[idx] = `### Batch ${idx + 1}/${chunks.length} (${chunk.files.join(", ")})\n${summary}`;
+        completed++;
+        if (progress && completed < chunks.length) {
+          progress.report({
+            message: `Analyzed ${completed}/${chunks.length} diff batches...`,
+          });
+        }
+      }
+    };
+
+    const workers = [];
+    for (let w = 0; w < Math.min(concurrency, chunks.length); w++) {
+      workers.push(worker());
     }
-    return `STAGED CHANGES SUMMARY (only lockfiles or excluded generated files modified):\n${stagedStat}`;
-  }
+    await Promise.all(workers);
 
-  const unstagedStat = await runGit(["diff", "--stat"], cwd);
-  if (unstagedStat.trim()) {
-    const unstagedDiff = await runGitDiffFiltered(["diff"], cwd);
-    if (unstagedDiff.trim()) {
-      return `UNSTAGED CHANGES SUMMARY:\n${unstagedStat}\n\nUNSTAGED DIFF:\n${unstagedDiff}`;
+    if (progress) {
+      progress.report({ message: "Synthesizing final result..." });
     }
-    return `UNSTAGED CHANGES SUMMARY (only lockfiles or excluded generated files modified):\n${unstagedStat}`;
-  }
 
-  const status = await runGit(["status", "--short"], cwd);
-  if (!status.trim()) {
-    return null;
+    const header = buildSmartHeader(smartDiff);
+    const synthesized = `${header}\n\nMULTI-PASS COMPLETE DIFF ANALYSIS (all ${smartDiff.activeFiles.length} changed files analyzed across ${chunks.length} batches):\n\n${chunkSummaries.join("\n\n")}`;
+    return { diffText: synthesized, usedMultiPass: true };
+  } catch (e) {
+    // Graceful fallback (e.g., free-tier rate limit on chunking): still cover all files via fair budget
+    return {
+      diffText: buildFairBudgetDiff(smartDiff, singlePassBudget),
+      usedMultiPass: false,
+    };
   }
-  return `UNTRACKED / MODIFIED FILES STATUS:\n${status}`;
 }
 
 function inspectDiffPreFlight(diffText, branchName = "") {
@@ -1182,6 +1327,7 @@ function inspectDiffPreFlight(diffText, branchName = "") {
 
   let currentFile = "unknown";
   for (const line of lines) {
+    if (line.length > 2000) continue;
     if (line.startsWith("+++ b/")) {
       currentFile = line.replace("+++ b/", "").trim();
       continue;
@@ -1239,13 +1385,13 @@ function inspectDiffPreFlight(diffText, branchName = "") {
   };
 }
 
-async function generateCommitMessage(repo, autoStage = false) {
+async function generateCommitMessage(repo, autoStage = false, progress = null) {
   const cwd = repo.rootUri.fsPath;
   const ctx = await resolveProviderContext();
   if (!ctx) return null;
 
-  let diffContent = await buildDiffContent(cwd, autoStage);
-  if (!diffContent) {
+  const smartDiff = await buildSmartWorkingDiff(cwd, autoStage);
+  if (!smartDiff) {
     vscode.window.showInformationMessage(
       "Smart Commit: No changes detected to commit.",
     );
@@ -1259,19 +1405,19 @@ async function generateCommitMessage(repo, autoStage = false) {
     ).trim();
   } catch (e) {}
 
-  const preFlight = inspectDiffPreFlight(diffContent, currentBranch);
+  const preFlight = inspectDiffPreFlight(
+    smartDiff.rawCodeDiffForScan,
+    currentBranch,
+  );
 
-  if (diffContent.length > 30000) {
-    diffContent =
-      diffContent.slice(0, 30000) + "\n\n[Diff truncated for length...]";
-  }
+  const { diffText } = await prepareAiDiffContext(smartDiff, ctx, progress);
 
   let ticketInstruction = "";
   if (preFlight.ticketId) {
     ticketInstruction = `Branch issue ticket detected: "${preFlight.ticketId}". Include this ticket ID in the commit scope or header (e.g. "<type>(${preFlight.ticketId}): <summary>").\n\n`;
   }
 
-  const userPrompt = `Analyze this git diff and produce the commit message:\n${ticketInstruction}${diffContent}`;
+  const userPrompt = `Analyze this git diff and produce the commit message:\n${ticketInstruction}${diffText}`;
   const commitMsg = await executeAiCompletion(
     ctx.provider,
     ctx.apiKey,
@@ -1382,6 +1528,7 @@ function scanDiffForSecurityIssues(diffText) {
 
   let currentFile = "";
   for (const line of lines) {
+    if (line.length > 2000) continue;
     if (line.startsWith("+++ b/")) {
       currentFile = line.replace("+++ b/", "").trim();
       continue;
@@ -1408,6 +1555,384 @@ function scanDiffForSecurityIssues(diffText) {
   }
 
   return issues;
+}
+
+function getLargeFileWarningBytes() {
+  const raw = getSetting("largeFileWarningMb");
+  const mb = raw === "" || raw === undefined || raw === null ? 2 : Number(raw);
+  if (!Number.isFinite(mb) || mb <= 0) return 0;
+  return Math.round(mb * 1024 * 1024);
+}
+
+function getAllowedHygieneKey(cwd) {
+  return `smartCommit.allowedHygiene:${String(cwd || "").toLowerCase()}`;
+}
+
+function getAllowedHygienePaths(cwd) {
+  try {
+    const stored = telemetryContext?.workspaceState?.get(getAllowedHygieneKey(cwd));
+    return Array.isArray(stored) ? stored : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+async function allowHygienePaths(cwd, relPaths) {
+  try {
+    if (!telemetryContext?.workspaceState) return;
+    const existing = new Set(getAllowedHygienePaths(cwd));
+    for (const p of relPaths || []) {
+      if (p) existing.add(String(p).replace(/\\/g, "/"));
+    }
+    await telemetryContext.workspaceState.update(
+      getAllowedHygieneKey(cwd),
+      Array.from(existing),
+    );
+  } catch (e) {}
+}
+
+async function getWorkingTreeStatusFiles(cwd) {
+  const stat = await runGit(["status", "--porcelain=v1", "-u"], cwd);
+  const lines = stat.split(/\r?\n/).filter((l) => l.length >= 4);
+  const files = [];
+
+  for (const l of lines) {
+    const x = l[0];
+    const y = l[1];
+    let relPath = l.substring(3).trim();
+    if (relPath.includes(" -> ")) {
+      relPath = relPath.split(" -> ")[1];
+    }
+    if (relPath.startsWith('"') && relPath.endsWith('"')) {
+      relPath = relPath.slice(1, -1);
+    }
+    relPath = relPath.replace(/\\/g, "/");
+    if (!relPath) continue;
+
+    let status = "M";
+    let isStaged = false;
+    if (x === "?" || y === "?") {
+      status = "U";
+      isStaged = false;
+    } else if (x === "A" || y === "A") {
+      status = "A";
+      isStaged = x === "A";
+    } else if (x === "D" || y === "D") {
+      status = "D";
+      isStaged = x === "D";
+    } else if (x === "R" || y === "R") {
+      status = "R";
+      isStaged = true;
+    } else {
+      status = "M";
+      isStaged = x !== " ";
+    }
+
+    const fileName = path.basename(relPath);
+    const dirName = path.dirname(relPath);
+    files.push({
+      fileName,
+      dirName: dirName === "." ? "" : dirName,
+      relPath,
+      path: relPath,
+      status,
+      isStaged,
+    });
+  }
+
+  return files;
+}
+
+async function applyGitignoreAndUntrack(cwd, patterns, affectedRelPaths = []) {
+  const result = addEntriesToGitignore(cwd, patterns);
+  await untrackIgnoredPaths(cwd, [...patterns, ...affectedRelPaths], runGit);
+  if (globalNotifyAllViews) {
+    globalNotifyAllViews();
+  }
+  sendTelemetryEvent("feature_used", { feature: "add_to_gitignore" });
+  return result;
+}
+
+async function showGitignoreSuccessToast(result, patternsUsed) {
+  const label =
+    result.added.length > 0
+      ? `Added ${result.added.join(", ")} to .gitignore (kept safely on disk).`
+      : `${patternsUsed.join(", ")} already in .gitignore (removed from Git index).`;
+  const openChoice = await vscode.window.showInformationMessage(
+    `Smart Git: ${label}`,
+    "Open .gitignore",
+  );
+  if (openChoice === "Open .gitignore" && fs.existsSync(result.gitignorePath)) {
+    const doc = await vscode.workspace.openTextDocument(result.gitignorePath);
+    await vscode.window.showTextDocument(doc, { preview: false });
+  }
+}
+
+async function promptAddToGitignore(cwd, relPath, isDirectory = false) {
+  const options = buildIgnoreOptionsForPath(relPath, isDirectory);
+  if (options.length === 0) return false;
+
+  const iconByKind = {
+    file: "$(file)",
+    folder: "$(folder)",
+    basename: "$(globe)",
+    extension: "$(symbol-file)",
+  };
+
+  const items = options.map((opt) => ({
+    label: `${iconByKind[opt.kind] || "$(eye-closed)"} ${opt.label}`,
+    description: opt.pattern,
+    detail: opt.description,
+    pattern: opt.pattern,
+  }));
+
+  items.push({
+    label: "$(edit) Custom .gitignore pattern...",
+    description: "Type a custom path or glob rule",
+    detail: "Example: Test/**, *.local.json, logs/",
+    isCustom: true,
+  });
+
+  const picked = await vscode.window.showQuickPick(items, {
+    title: "Smart Git: Add to .gitignore",
+    placeHolder: `Choose how to ignore "${relPath}" (file stays safely on disk)`,
+  });
+  if (!picked) return false;
+
+  let chosenPattern = picked.pattern;
+  if (picked.isCustom) {
+    const entered = await vscode.window.showInputBox({
+      title: "Smart Git: Custom .gitignore Pattern",
+      prompt: "Enter the file, folder, or glob pattern to add to .gitignore",
+      value: isDirectory ? `${relPath.replace(/\/+$/, "")}/` : relPath,
+      ignoreFocusOut: true,
+      validateInput: (v) => (!v || !v.trim() ? "Pattern cannot be empty" : null),
+    });
+    if (!entered || !entered.trim()) return false;
+    chosenPattern = entered.trim();
+  }
+
+  const result = await applyGitignoreAndUntrack(cwd, [chosenPattern], [relPath]);
+  showGitignoreSuccessToast(result, [chosenPattern]);
+  return true;
+}
+
+async function runInteractiveRiskyFilesReview(cwd, findings) {
+  if (!findings || findings.length === 0) {
+    vscode.window.showInformationMessage(
+      "Smart Git Safety Guard: All pending files look clean and safe to commit.",
+    );
+    return { ignoredCount: 0, allowedCount: 0, cancelled: false };
+  }
+
+  const pickItems = findings.map((f) => ({
+    label: `${f.severity === "critical" ? "$(error)" : "$(warning)"} ${f.path}`,
+    description: `${f.badge} — ${f.reason}`,
+    detail: `Adds "${f.suggestedRule}" to .gitignore${f.status !== "U" ? " and removes from Git index (kept on disk)" : ""}`,
+    picked: true,
+    finding: f,
+  }));
+
+  const selected = await vscode.window.showQuickPick(pickItems, {
+    canPickMany: true,
+    title: "Smart Git Safety Guard: Review Risky / Ignorable Files",
+    placeHolder: "Checked files will be added to .gitignore & unstaged. Uncheck files you intend to keep in Git.",
+    ignoreFocusOut: true,
+  });
+
+  if (selected === undefined) {
+    return { ignoredCount: 0, allowedCount: 0, cancelled: true };
+  }
+
+  const selectedSet = new Set(selected.map((s) => s.finding.path));
+  const toIgnore = selected.map((s) => s.finding);
+  const unchecked = findings.filter((f) => !selectedSet.has(f.path));
+
+  let ignoredCount = 0;
+  if (toIgnore.length > 0) {
+    const patterns = Array.from(new Set(toIgnore.map((f) => f.suggestedRule)));
+    const relPaths = toIgnore.map((f) => f.path);
+    const result = await applyGitignoreAndUntrack(cwd, patterns, relPaths);
+    ignoredCount = toIgnore.length;
+    showGitignoreSuccessToast(result, patterns);
+  }
+
+  let allowedCount = 0;
+  if (unchecked.length > 0) {
+    const nonCriticalUnchecked = unchecked.filter((f) => f.severity !== "critical");
+    if (nonCriticalUnchecked.length > 0) {
+      const remember = await vscode.window.showInformationMessage(
+        `Smart Git: Keep ${nonCriticalUnchecked.length} unchecked file(s) in Git without future warnings in this workspace?`,
+        "Remember Choice",
+        "Ask Next Time",
+      );
+      if (remember === "Remember Choice") {
+        await allowHygienePaths(
+          cwd,
+          nonCriticalUnchecked.map((f) => f.path),
+        );
+        allowedCount = nonCriticalUnchecked.length;
+        if (globalNotifyAllViews) globalNotifyAllViews();
+      }
+    }
+  }
+
+  return { ignoredCount, allowedCount, cancelled: false };
+}
+
+async function runPreCommitSafetyGuard(cwd, { willAutoStage = false } = {}) {
+  if (getSetting("preCommitGuard") === false) {
+    return "proceed";
+  }
+
+  let workingFiles = [];
+  try {
+    workingFiles = await getWorkingTreeStatusFiles(cwd);
+  } catch (e) {
+    return "proceed";
+  }
+
+  const targetFiles = willAutoStage
+    ? workingFiles
+    : workingFiles.filter((f) => f.isStaged);
+
+  if (targetFiles.length === 0) {
+    return "proceed";
+  }
+
+  const findings = analyzeFilesForGitHygiene(cwd, targetFiles, {
+    largeFileThresholdBytes: getLargeFileWarningBytes(),
+    allowedPaths: getAllowedHygienePaths(cwd),
+  });
+
+  // Also scan safe code diff (including untracked files when auto-staging) for leaked API keys / private keys
+  let secretIssues = [];
+  try {
+    const diffMode = willAutoStage ? "unstaged" : "staged";
+    const smartDiff = await collectSmartDiff({
+      cwd,
+      mode: diffMode,
+      runGit,
+      excludePatterns: getExcludePatterns(),
+    });
+    if (smartDiff && smartDiff.rawCodeDiffForScan) {
+      secretIssues = secretIssues.concat(
+        scanDiffForSecurityIssues(smartDiff.rawCodeDiffForScan),
+      );
+    }
+    if (willAutoStage) {
+      const untrackedDiff = await collectUntrackedSmartDiff({
+        cwd,
+        runGit,
+        excludePatterns: getExcludePatterns(),
+      });
+      if (untrackedDiff && untrackedDiff.rawCodeDiffForScan) {
+        secretIssues = secretIssues.concat(
+          scanDiffForSecurityIssues(untrackedDiff.rawCodeDiffForScan),
+        );
+      }
+    }
+  } catch (e) {}
+
+  if (findings.length === 0 && secretIssues.length === 0) {
+    return "proceed";
+  }
+
+  const detailLines = [];
+  for (const s of secretIssues.slice(0, 4)) {
+    detailLines.push(`• [SECRET] ${s.type} detected in ${s.file}`);
+  }
+  for (const f of findings.slice(0, 6)) {
+    detailLines.push(`• [${f.badge}] ${f.path} — ${f.reason}`);
+  }
+  const hiddenCount =
+    Math.max(0, secretIssues.length - 4) + Math.max(0, findings.length - 6);
+  if (hiddenCount > 0) {
+    detailLines.push(`• ...and ${hiddenCount} more flagged item(s)`);
+  }
+
+  const hasSecrets = secretIssues.length > 0;
+  const hasFiles = findings.length > 0;
+
+  if (hasSecrets && !hasFiles) {
+    const choice = await vscode.window.showWarningMessage(
+      "Smart Git Safety Guard: Potential secret detected in code diff!",
+      {
+        modal: true,
+        detail: `${detailLines.join("\n")}\n\nCommitting hardcoded secrets exposes them permanently in Git history.`,
+      },
+      "Commit Anyway (Risky)",
+    );
+    return choice === "Commit Anyway (Risky)" ? "proceed" : "cancelled";
+  }
+
+  if (hasSecrets && hasFiles) {
+    const choice = await vscode.window.showWarningMessage(
+      "Smart Git Safety Guard: Secrets & risky files detected before commit!",
+      {
+        modal: true,
+        detail: `${detailLines.join("\n")}\n\nRecommended: ignore the flagged files and remove hardcoded secrets from code before committing.`,
+      },
+      "Ignore Risky Files & Cancel Commit",
+      "Commit Anyway (Risky)",
+    );
+    if (choice === "Ignore Risky Files & Cancel Commit") {
+      const patterns = Array.from(new Set(findings.map((f) => f.suggestedRule)));
+      const result = await applyGitignoreAndUntrack(
+        cwd,
+        patterns,
+        findings.map((f) => f.path),
+      );
+      showGitignoreSuccessToast(result, patterns);
+      return "cancelled";
+    }
+    return choice === "Commit Anyway (Risky)" ? "proceed" : "cancelled";
+  }
+
+  // Risky files only (secrets in code = 0)
+  const choice = await vscode.window.showWarningMessage(
+    `Smart Git Safety Guard: ${findings.length} file${findings.length === 1 ? "" : "s"} may not belong in Git`,
+    {
+      modal: true,
+      detail: `${detailLines.join("\n")}\n\nAdding them to .gitignore keeps the files safely on disk while preventing repo bloat or accidental leaks.`,
+    },
+    "Add to .gitignore & Continue",
+    "Choose Per File...",
+    "Commit Anyway",
+  );
+
+  if (!choice) return "cancelled";
+
+  if (choice === "Commit Anyway") {
+    return "proceed";
+  }
+
+  if (choice === "Add to .gitignore & Continue") {
+    const patterns = Array.from(new Set(findings.map((f) => f.suggestedRule)));
+    await applyGitignoreAndUntrack(
+      cwd,
+      patterns,
+      findings.map((f) => f.path),
+    );
+  } else if (choice === "Choose Per File...") {
+    const review = await runInteractiveRiskyFilesReview(cwd, findings);
+    if (review.cancelled) return "cancelled";
+  }
+
+  // Verify remaining changes still exist after ignoring flagged files
+  const remainingFiles = await getWorkingTreeStatusFiles(cwd);
+  const remainingTarget = willAutoStage
+    ? remainingFiles
+    : remainingFiles.filter((f) => f.isStaged);
+
+  if (remainingTarget.length === 0) {
+    vscode.window.showInformationMessage(
+      "Smart Git: Flagged files were added to .gitignore (kept safely on disk). No other changes left to commit.",
+    );
+    return "cancelled";
+  }
+
+  return "proceed";
 }
 
 function getPackageJsonInfo(cwd) {
@@ -1730,6 +2255,18 @@ function activate(context) {
             command: "smartCommit.compareBranches",
           },
           {
+            label: "$(shield) Review Risky / Ignorable Files",
+            description:
+              "Scan pending changes for secrets, large blobs & generated files",
+            command: "smartCommit.reviewRiskyFiles",
+          },
+          {
+            label: "$(eye-closed) Add File or Folder to .gitignore",
+            description:
+              "Ignore a file, folder, or pattern and untrack from Git safely",
+            command: "smartCommit.addToGitignore",
+          },
+          {
             label: isFast
               ? "$(shield) Switch to Safe Mode"
               : "$(zap) Switch to Fast Mode (Instant Push)",
@@ -1805,9 +2342,9 @@ function activate(context) {
           title: "Smart Commit: Generating commit message...",
           cancellable: false,
         },
-        async () => {
+        async (progress) => {
           try {
-            const msg = await generateCommitMessage(repo, autoStage);
+            const msg = await generateCommitMessage(repo, autoStage, progress);
             if (msg) {
               repo.inputBox.value = msg;
               notifyAllViews({ commitText: msg });
@@ -1838,6 +2375,12 @@ function activate(context) {
       }
 
       const cwd = repo.rootUri.fsPath;
+      const hasStagedBefore = await hasStagedChanges(cwd);
+      const guardResult = await runPreCommitSafetyGuard(cwd, {
+        willAutoStage: !hasStagedBefore,
+      });
+      if (guardResult !== "proceed") return;
+
       let msg = "";
 
       await vscode.window.withProgress(
@@ -1846,13 +2389,12 @@ function activate(context) {
           title: "Smart Commit: Generating commit message...",
           cancellable: false,
         },
-        async () => {
+        async (progress) => {
           try {
-            const stagedCheck = await runGit(["diff", "--cached"], cwd);
-            if (!stagedCheck.trim()) {
+            if (!(await hasStagedChanges(cwd))) {
               await runGit(["add", "-A"], cwd);
             }
-            msg = await generateCommitMessage(repo, false);
+            msg = await generateCommitMessage(repo, false, progress);
             if (msg) {
               repo.inputBox.value = msg;
             }
@@ -1986,7 +2528,15 @@ function activate(context) {
               targetBranch,
             );
             try {
-              diffBody = await runGitDiffFiltered(["diff", `${targetBranch}...HEAD`], cwd);
+              const syncSmartDiff = await collectSmartDiff({
+                cwd,
+                mode: "range",
+                rangeSpec: `${targetBranch}...HEAD`,
+                baseRef: targetBranch,
+                runGit,
+                excludePatterns: getExcludePatterns(),
+              });
+              diffBody = syncSmartDiff ? syncSmartDiff.rawCodeDiffForScan : "";
             } catch (e) {
               diffBody = "";
             }
@@ -2107,7 +2657,7 @@ function activate(context) {
           title: "Smart Commit: Generating PR Description...",
           cancellable: false,
         },
-        async () => {
+        async (progress) => {
           try {
             const currentBranch = (
               await runGit(["rev-parse", "--abbrev-ref", "HEAD"], cwd)
@@ -2146,27 +2696,33 @@ function activate(context) {
               ).catch(() => "");
             }
 
-            let diffStat = "";
+            let prSmartDiff = null;
             try {
-              diffStat = await runGit(
-                ["diff", `${baseBranch}...HEAD`, "--stat"],
+              prSmartDiff = await collectSmartDiff({
                 cwd,
-              );
+                mode: "range",
+                rangeSpec: `${baseBranch}...HEAD`,
+                baseRef: baseBranch,
+                runGit,
+                excludePatterns: getExcludePatterns(),
+              });
             } catch (e) {
-              diffStat = await runGit(["diff", "--stat"], cwd).catch(() => "");
+              prSmartDiff = null;
+            }
+            if (!prSmartDiff) {
+              prSmartDiff = await collectSmartDiff({
+                cwd,
+                mode: "unstaged",
+                runGit,
+                excludePatterns: getExcludePatterns(),
+              }).catch(() => null);
             }
 
-            let diffBody = "";
-            try {
-              diffBody = await runGitDiffFiltered(["diff", `${baseBranch}...HEAD`], cwd);
-            } catch (e) {
-              diffBody = await runGitDiffFiltered(["diff"], cwd).catch(() => "");
-            }
-
-            if (diffBody.length > 30000) {
-              diffBody =
-                diffBody.slice(0, 30000) + "\n\n[Diff truncated for length...]";
-            }
+            const { diffText: preparedPrDiff } = await prepareAiDiffContext(
+              prSmartDiff,
+              ctx,
+              progress,
+            );
 
             const prPrompt = `Current Branch: ${currentBranch}
 Target Base Branch: ${baseBranch}
@@ -2174,11 +2730,7 @@ Target Base Branch: ${baseBranch}
 COMMITS IN BRANCH:
 ${commitLog || "(no commits found)"}
 
-CHANGES SUMMARY:
-${diffStat || "(no summary)"}
-
-CODE DIFF:
-${diffBody || "(no diff)"}
+${preparedPrDiff || "CHANGES SUMMARY:\n(no diff)"}
 
 Please generate the full Pull Request description:`;
 
@@ -2267,7 +2819,7 @@ Please generate the full Pull Request description:`;
           title: `Smart Git: Comparing "${currentBranch}" vs "${selectedTarget}" & scanning security...`,
           cancellable: false,
         },
-        async () => {
+        async (progress) => {
           try {
             const conflictCheck = await checkMergeConflicts(
               cwd,
@@ -2299,27 +2851,24 @@ Please generate the full Pull Request description:`;
               commitCount = 0;
             }
 
-            let diffStat = "";
+            let compareSmartDiff = null;
             try {
-              diffStat = await runGit(
-                ["diff", `${selectedTarget}...HEAD`, "--stat"],
+              compareSmartDiff = await collectSmartDiff({
                 cwd,
-              );
+                mode: "range",
+                rangeSpec: `${selectedTarget}...HEAD`,
+                baseRef: selectedTarget,
+                runGit,
+                excludePatterns: getExcludePatterns(),
+              });
             } catch (e) {
-              diffStat = "";
+              compareSmartDiff = null;
             }
 
-            let diffBody = "";
-            try {
-              diffBody = await runGitDiffFiltered(
-                ["diff", `${selectedTarget}...HEAD`],
-                cwd,
-              );
-            } catch (e) {
-              diffBody = "";
-            }
-
-            const securityIssues = scanDiffForSecurityIssues(diffBody);
+            const diffStat = compareSmartDiff ? compareSmartDiff.statText : "";
+            const securityIssues = scanDiffForSecurityIssues(
+              compareSmartDiff ? compareSmartDiff.rawCodeDiffForScan : "",
+            );
 
             let reportMarkdown = "";
 
@@ -2370,6 +2919,9 @@ Analyze the conflicts and provide the complete resolution guide:`;
                   "\n\n";
               }
 
+              const { diffText: preparedCompareDiff } =
+                await prepareAiDiffContext(compareSmartDiff, ctx, progress);
+
               const prompt = `Current Working Branch: ${currentBranch}
 Target Base Branch: ${selectedTarget}
 ${securityIssues.length > 0 ? `SECURITY WARNING: Found ${securityIssues.length} potential secrets in diff.` : "SECURITY: Clean, no leaked credentials detected."}
@@ -2377,11 +2929,7 @@ ${securityIssues.length > 0 ? `SECURITY WARNING: Found ${securityIssues.length} 
 COMMITS UNIQUE TO ${currentBranch}:
 ${commitLog || "(no new commits)"}
 
-MODIFIED FILES STAT:
-${diffStat || "(no files modified)"}
-
-DIFF DETAILS:
-${diffBody.slice(0, 25000) || "(no diff)"}
+${preparedCompareDiff || "MODIFIED FILES STAT:\n(no files modified)"}
 
 Write a comprehensive branch comparison and architecture report:`;
 
@@ -2982,6 +3530,12 @@ Write a comprehensive branch comparison and architecture report:`;
         } catch (e) {}
       }
 
+      const hasStagedBefore = await hasStagedChanges(cwd);
+      const guardResult = await runPreCommitSafetyGuard(cwd, {
+        willAutoStage: !hasStagedBefore,
+      });
+      if (guardResult !== "proceed") return;
+
       if (!msg) {
         await vscode.window.withProgress(
           {
@@ -2989,13 +3543,12 @@ Write a comprehensive branch comparison and architecture report:`;
             title: "Smart Commit: Generating commit message...",
             cancellable: false,
           },
-          async () => {
+          async (progress) => {
             try {
-              const stagedCheck = await runGit(["diff", "--cached"], cwd);
-              if (!stagedCheck.trim()) {
+              if (!(await hasStagedChanges(cwd))) {
                 await runGit(["add", "-A"], cwd);
               }
-              msg = await generateCommitMessage(repo, false);
+              msg = await generateCommitMessage(repo, false, progress);
               if (msg) {
                 repo.inputBox.value = msg;
                 notifyAllViews({ commitText: msg });
@@ -3041,8 +3594,7 @@ Write a comprehensive branch comparison and architecture report:`;
         },
         async () => {
           try {
-            const stagedCheck = (await runGit(["diff", "--cached"], cwd)).trim();
-            if (!stagedCheck) {
+            if (!(await hasStagedChanges(cwd))) {
               await runGit(["add", "-A"], cwd);
             }
             await runGit(["commit", "-m", msg], cwd);
@@ -3081,6 +3633,12 @@ Write a comprehensive branch comparison and architecture report:`;
           return;
         }
         const cwd = repo.rootUri.fsPath;
+        const hasStagedBefore = await hasStagedChanges(cwd);
+        const guardResult = await runPreCommitSafetyGuard(cwd, {
+          willAutoStage: !hasStagedBefore,
+        });
+        if (guardResult !== "proceed") return;
+
         let commitMsg = (customMsg || (repo.inputBox && repo.inputBox.value) || "").trim();
         if (!commitMsg) {
           await vscode.window.withProgress(
@@ -3089,13 +3647,12 @@ Write a comprehensive branch comparison and architecture report:`;
               title: "Smart Git: Generating commit message with AI...",
               cancellable: false,
             },
-            async () => {
+            async (progress) => {
               try {
-                const stagedCheck = (await runGit(["diff", "--cached"], cwd)).trim();
-                if (!stagedCheck) {
+                if (!(await hasStagedChanges(cwd))) {
                   await runGit(["add", "-A"], cwd);
                 }
-                commitMsg = await generateCommitMessage(repo, false);
+                commitMsg = await generateCommitMessage(repo, false, progress);
                 if (commitMsg && repo.inputBox) {
                   repo.inputBox.value = commitMsg;
                 }
@@ -3119,8 +3676,7 @@ Write a comprehensive branch comparison and architecture report:`;
             cancellable: false,
           },
           async () => {
-            const staged = (await runGit(["diff", "--cached"], cwd)).trim();
-            if (!staged) {
+            if (!(await hasStagedChanges(cwd))) {
               await runGit(["add", "-A"], cwd);
             }
             await runGit(["commit", "-m", commitMsg], cwd);
@@ -3370,6 +3926,146 @@ Write a comprehensive branch comparison and architecture report:`;
     },
   );
 
+  // 17. Command: Add File or Folder to .gitignore (Explorer context menu, Palette, or Sidebar)
+  const disposableAddToGitignore = vscode.commands.registerCommand(
+    "smartCommit.addToGitignore",
+    async (uriArg, multiUris) => {
+      const repo = getTargetRepository(uriArg);
+      if (!repo) {
+        vscode.window.showErrorMessage("No active Git repository found.");
+        return;
+      }
+      const cwd = repo.rootUri.fsPath;
+
+      // Multi-select from VS Code Explorer context menu
+      if (Array.isArray(multiUris) && multiUris.length > 1) {
+        const patterns = [];
+        const relPaths = [];
+        for (const u of multiUris) {
+          if (!u || !u.fsPath) continue;
+          const rel = path.relative(cwd, u.fsPath).replace(/\\/g, "/");
+          if (!rel || rel.startsWith("..")) continue;
+          let isDir = false;
+          try {
+            isDir = fs.statSync(u.fsPath).isDirectory();
+          } catch (e) {}
+          patterns.push(isDir ? `${rel.replace(/\/+$/, "")}/` : rel);
+          relPaths.push(rel);
+        }
+        if (patterns.length === 0) {
+          vscode.window.showWarningMessage(
+            "Smart Git: Selected items are outside the active Git repository.",
+          );
+          return;
+        }
+        const confirm = await vscode.window.showInformationMessage(
+          `Smart Git: Add ${patterns.length} selected items to .gitignore?`,
+          {
+            modal: true,
+            detail: `${patterns.slice(0, 8).map((p) => `• ${p}`).join("\n")}${patterns.length > 8 ? `\n• ...and ${patterns.length - 8} more` : ""}\n\nFiles stay safely on disk and are removed from Git tracking if staged.`,
+          },
+          "Add to .gitignore",
+        );
+        if (confirm !== "Add to .gitignore") return;
+        const result = await applyGitignoreAndUntrack(cwd, patterns, relPaths);
+        showGitignoreSuccessToast(result, patterns);
+        return;
+      }
+
+      // Single URI from Explorer context menu
+      if (uriArg && uriArg.fsPath) {
+        const rel = path.relative(cwd, uriArg.fsPath).replace(/\\/g, "/");
+        if (!rel || rel.startsWith("..")) {
+          vscode.window.showWarningMessage(
+            "Smart Git: Selected item is outside the active Git repository.",
+          );
+          return;
+        }
+        let isDir = false;
+        try {
+          isDir = fs.statSync(uriArg.fsPath).isDirectory();
+        } catch (e) {}
+        await promptAddToGitignore(cwd, rel, isDir);
+        return;
+      }
+
+      // Invoked from Command Palette / Quick Menu: let user pick from pending changes, active editor, or custom pattern
+      const pendingFiles = await getWorkingTreeStatusFiles(cwd).catch(() => []);
+      const pickItems = [];
+      const seen = new Set();
+
+      const activeFsPath = vscode.window.activeTextEditor?.document?.uri?.fsPath;
+      if (activeFsPath) {
+        const activeRel = path.relative(cwd, activeFsPath).replace(/\\/g, "/");
+        if (activeRel && !activeRel.startsWith("..")) {
+          seen.add(activeRel);
+          pickItems.push({
+            label: `$(file) ${activeRel}`,
+            description: "Currently open file",
+            relPath: activeRel,
+          });
+        }
+      }
+
+      for (const f of pendingFiles) {
+        if (seen.has(f.relPath)) continue;
+        seen.add(f.relPath);
+        pickItems.push({
+          label: `$(file) ${f.relPath}`,
+          description: f.status === "U" ? "Untracked" : f.isStaged ? "Staged" : "Modified",
+          relPath: f.relPath,
+        });
+      }
+
+      pickItems.push({
+        label: "$(edit) Enter custom file or folder pattern...",
+        description: "Type any path or glob (e.g. Test/, *.log, .env.local)",
+        isCustom: true,
+      });
+
+      const chosen = await vscode.window.showQuickPick(pickItems, {
+        title: "Smart Git: Select File or Folder to Add to .gitignore",
+        placeHolder: "Pick a file to see file/folder/extension ignore options, or enter a custom pattern",
+      });
+      if (!chosen) return;
+
+      if (chosen.isCustom) {
+        const entered = await vscode.window.showInputBox({
+          title: "Smart Git: Custom .gitignore Pattern",
+          prompt: "Enter file, folder (ending with /), or glob pattern",
+          placeHolder: "e.g. Test/, graphify-out/, *.log",
+          ignoreFocusOut: true,
+          validateInput: (v) => (!v || !v.trim() ? "Pattern cannot be empty" : null),
+        });
+        if (!entered || !entered.trim()) return;
+        const result = await applyGitignoreAndUntrack(cwd, [entered.trim()], []);
+        showGitignoreSuccessToast(result, [entered.trim()]);
+        return;
+      }
+
+      await promptAddToGitignore(cwd, chosen.relPath, false);
+    },
+  );
+
+  // 18. Command: Review Risky / Ignorable Files
+  const disposableReviewRisky = vscode.commands.registerCommand(
+    "smartCommit.reviewRiskyFiles",
+    async (arg) => {
+      const repo = getTargetRepository(arg);
+      if (!repo) {
+        vscode.window.showErrorMessage("No active Git repository found.");
+        return;
+      }
+      const cwd = repo.rootUri.fsPath;
+      const pendingFiles = await getWorkingTreeStatusFiles(cwd).catch(() => []);
+      const findings = analyzeFilesForGitHygiene(cwd, pendingFiles, {
+        largeFileThresholdBytes: getLargeFileWarningBytes(),
+        allowedPaths: getAllowedHygienePaths(cwd),
+      });
+      await runInteractiveRiskyFilesReview(cwd, findings);
+    },
+  );
+
   context.subscriptions.push(
     statusBar,
     disposableQuickMenu,
@@ -3389,6 +4085,8 @@ Write a comprehensive branch comparison and architecture report:`;
     disposablePushCommits,
     disposableUndoCommit,
     disposableSwitchBranch,
+    disposableAddToGitignore,
+    disposableReviewRisky,
     viewDisposable1,
     viewDisposable2,
   );
@@ -3675,6 +4373,51 @@ class SmartGitViewProvider {
             vscode.window.setStatusBarMessage("Smart Git: Copied to clipboard", 2000);
           }
           break;
+        case "ignoreFile": {
+          try {
+            const repo = getTargetRepository();
+            if (!repo || !data.relPath) break;
+            await promptAddToGitignore(repo.rootUri.fsPath, data.relPath, false);
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `Smart Git: Could not add "${data.relPath}" to .gitignore: ${err.message}`,
+            );
+          }
+          break;
+        }
+        case "revealInOS": {
+          try {
+            const repo = getTargetRepository();
+            if (!repo || !data.relPath) break;
+            const fullPath = path.join(repo.rootUri.fsPath, data.relPath);
+            if (fs.existsSync(fullPath)) {
+              await vscode.commands.executeCommand(
+                "revealFileInOS",
+                vscode.Uri.file(fullPath),
+              );
+            } else {
+              const parentDir = path.dirname(fullPath);
+              if (fs.existsSync(parentDir)) {
+                await vscode.commands.executeCommand(
+                  "revealFileInOS",
+                  vscode.Uri.file(parentDir),
+                );
+              } else {
+                vscode.window.showWarningMessage(
+                  `Smart Git: Path not found on disk: ${data.relPath}`,
+                );
+              }
+            }
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `Smart Git: Could not open in file explorer: ${err.message}`,
+            );
+          }
+          break;
+        }
+        case "reviewRiskyFiles":
+          vscode.commands.executeCommand("smartCommit.reviewRiskyFiles");
+          break;
         case "refresh":
           this.updateState();
           break;
@@ -3801,9 +4544,8 @@ class SmartGitViewProvider {
         } catch (e) {}
 
         const stat = await runGit(["status", "--porcelain=v1", "-u"], cwd);
-        const lines = stat.split("\n").filter(Boolean);
+        const lines = stat.split(/\r?\n/).filter((l) => l.length >= 4);
         lines.forEach((l) => {
-          if (l.length < 3) return;
           const x = l[0];
           const y = l[1];
           if (x !== " " && x !== "?") stagedCount++;
@@ -3816,6 +4558,7 @@ class SmartGitViewProvider {
           if (relPath.startsWith('"') && relPath.endsWith('"')) {
             relPath = relPath.slice(1, -1);
           }
+          relPath = relPath.replace(/\\/g, "/");
 
           let status = "M";
           let isStaged = false;
@@ -3848,6 +4591,26 @@ class SmartGitViewProvider {
             isStaged,
           });
         });
+
+        // Attach instant local hygiene findings (<5 ms) so the sidebar can surface risky files
+        if (getSetting("preCommitGuard") !== false && files.length > 0) {
+          const findings = analyzeFilesForGitHygiene(cwd, files, {
+            largeFileThresholdBytes: getLargeFileWarningBytes(),
+            allowedPaths: getAllowedHygienePaths(cwd),
+          });
+          const riskByPath = new Map(findings.map((f) => [f.path, f]));
+          for (const f of files) {
+            const hit = riskByPath.get(f.relPath);
+            if (hit) {
+              f.risk = {
+                severity: hit.severity,
+                badge: hit.badge,
+                reason: hit.reason,
+                suggestedRule: hit.suggestedRule,
+              };
+            }
+          }
+        }
       }
     } catch (e) {}
 
@@ -3894,58 +4657,125 @@ class SmartGitViewProvider {
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <style>
+    :root {
+      --sg-radius-sm: 6px;
+      --sg-radius-md: 8px;
+      --sg-radius-lg: 10px;
+      --sg-border: var(--vscode-panel-border, rgba(128, 128, 128, 0.22));
+      --sg-border-subtle: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+      --sg-border-hover: color-mix(in srgb, var(--vscode-foreground) 22%, transparent);
+      --sg-surface: color-mix(in srgb, var(--vscode-editor-background) 82%, var(--vscode-sideBar-background, transparent));
+      --sg-surface-elevated: color-mix(in srgb, var(--vscode-foreground) 4%, var(--vscode-editor-background));
+      --sg-muted: var(--vscode-descriptionForeground, rgba(128, 128, 128, 0.85));
+      --sg-transition: 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
     * {
       box-sizing: border-box;
       margin: 0;
       padding: 0;
     }
+
     body {
       font-family: var(--vscode-font-family);
       font-size: var(--vscode-font-size);
       color: var(--vscode-foreground);
       background: transparent;
-      padding: 10px 8px;
+      padding: 12px 10px 10px;
       user-select: none;
+      -webkit-font-smoothing: antialiased;
     }
+
+    ::-webkit-scrollbar {
+      width: 5px;
+      height: 5px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--vscode-foreground) 18%, transparent);
+      border-radius: 99px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: color-mix(in srgb, var(--vscode-foreground) 32%, transparent);
+    }
+
+    /* Top Cockpit Header */
     .header-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 6px;
-      margin-bottom: 10px;
+      margin-bottom: 11px;
     }
     .brand-group {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 7px;
+      min-width: 0;
     }
     .brand-icon {
-      width: 20px;
-      height: 20px;
-      border-radius: 4px;
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
       object-fit: cover;
-      vertical-align: middle;
       cursor: pointer;
-      box-shadow: 0 1px 3px rgba(0,0,0,0.2);
-      transition: transform 0.15s ease;
+      border: 1px solid var(--sg-border-subtle);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
+      transition: transform var(--sg-transition), box-shadow var(--sg-transition);
       flex-shrink: 0;
     }
     .brand-icon:hover {
-      transform: scale(1.08);
+      transform: translateY(-1px) scale(1.04);
+      box-shadow: 0 4px 10px rgba(0, 0, 0, 0.22);
     }
     .pill {
       display: inline-flex;
       align-items: center;
       gap: 5px;
       font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 12px;
-      background: var(--vscode-badge-background);
-      color: var(--vscode-badge-foreground);
+      line-height: 1;
+      padding: 5px 9px;
+      border-radius: 99px;
+      background: var(--sg-surface-elevated);
+      color: var(--vscode-foreground);
       cursor: pointer;
-      border: 1px solid var(--vscode-contrastBorder, var(--vscode-widget-border, transparent));
-      transition: opacity 0.15s ease, transform 0.1s ease;
+      border: 1px solid var(--vscode-contrastBorder, var(--sg-border-subtle));
+      transition: background var(--sg-transition), border-color var(--sg-transition), transform var(--sg-transition), box-shadow var(--sg-transition);
       white-space: nowrap;
+      max-width: 100%;
+      overflow: hidden;
+    }
+    .pill:hover {
+      background: var(--vscode-list-hoverBackground);
+      border-color: var(--sg-border-hover);
+      transform: translateY(-1px);
+    }
+    .pill:active {
+      transform: translateY(0);
+    }
+    .pill-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #10b981;
+      box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.2);
+      flex-shrink: 0;
+    }
+    .pill-label {
+      color: var(--sg-muted);
+      font-size: 10px;
+      font-weight: 500;
+    }
+    .pill-value {
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .pill-chevron {
+      opacity: 0.6;
+      flex-shrink: 0;
     }
     .pill-icon {
       display: inline-flex;
@@ -3953,250 +4783,406 @@ class SmartGitViewProvider {
       justify-content: center;
       flex-shrink: 0;
     }
-    .pill:hover {
-      opacity: 0.85;
-      transform: translateY(-1px);
+    .pill-safe {
+      background: rgba(37, 99, 235, 0.12);
+      border-color: rgba(59, 130, 246, 0.35);
+      color: var(--vscode-textLink-foreground, #3b82f6);
+      font-weight: 600;
+    }
+    .pill-safe:hover {
+      background: rgba(37, 99, 235, 0.2);
+      border-color: rgba(59, 130, 246, 0.55);
     }
     .pill-fast {
-      background: #c25e00;
-      color: #ffffff;
+      background: rgba(217, 119, 6, 0.14);
+      border-color: rgba(245, 158, 11, 0.4);
+      color: var(--vscode-editorWarning-foreground, #d97706);
+      font-weight: 600;
     }
-    .pill-safe {
-      background: #1b6ca8;
-      color: #ffffff;
+    .pill-fast:hover {
+      background: rgba(217, 119, 6, 0.22);
+      border-color: rgba(245, 158, 11, 0.6);
     }
-    .commit-box-container {
+
+    /* Unified Commit Composer Card */
+    .composer-card {
       margin-bottom: 10px;
+      border-radius: var(--sg-radius-md);
+      background: var(--vscode-input-background);
+      border: 1px solid var(--vscode-input-border, var(--sg-border));
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
+      overflow: hidden;
+      transition: border-color var(--sg-transition), box-shadow var(--sg-transition);
+    }
+    .composer-card:focus-within {
+      border-color: var(--vscode-focusBorder);
+      box-shadow: 0 0 0 1px var(--vscode-focusBorder);
     }
     .commit-textarea {
       width: 100%;
-      min-height: 165px;
-      height: 215px;
-      padding: 10px;
+      min-height: 152px;
+      height: 196px;
+      padding: 10px 11px;
       font-family: var(--vscode-editor-font-family, monospace);
       font-size: 12px;
-      line-height: 1.45;
-      background: var(--vscode-input-background);
+      line-height: 1.5;
+      background: transparent;
       color: var(--vscode-input-foreground);
-      border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, rgba(128,128,128,0.35)));
-      border-radius: 4px;
+      border: none;
       resize: vertical;
       outline: none;
       user-select: text;
+      display: block;
     }
-    .commit-textarea:focus {
-      border-color: var(--vscode-focusBorder);
+    .commit-textarea::placeholder {
+      color: var(--vscode-input-placeholderForeground, var(--sg-muted));
+      opacity: 0.8;
     }
     .commit-box-footer {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      padding: 5px 10px;
       font-size: 10px;
-      opacity: 0.75;
-      margin-top: 3px;
-      padding: 0 2px;
+      color: var(--sg-muted);
+      background: color-mix(in srgb, var(--vscode-foreground) 3%, transparent);
+      border-top: 1px solid var(--sg-border-subtle);
     }
-    .clear-link {
+    .composer-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .header-limit-warn {
+      color: var(--vscode-editorWarning-foreground, #d97706);
+      font-weight: 600;
+    }
+    .composer-links {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .micro-link {
+      background: transparent;
+      border: none;
+      font-family: inherit;
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--sg-muted);
       cursor: pointer;
-      color: var(--vscode-textLink-foreground);
+      padding: 1px 4px;
+      border-radius: 4px;
+      transition: color var(--sg-transition), background var(--sg-transition);
     }
-    .clear-link:hover {
-      text-decoration: underline;
+    .micro-link:hover {
+      color: var(--vscode-foreground);
+      background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.16));
     }
+
+    /* Luxury Primary & Split Action Buttons */
     .hero-btn {
       width: 100%;
+      position: relative;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: 9px 10px;
-      border-radius: 5px;
-      border: 1px solid var(--vscode-contrastBorder, transparent);
+      padding: 10px 12px;
+      border-radius: var(--sg-radius-md);
+      border: 1px solid var(--vscode-contrastBorder, rgba(255, 255, 255, 0.12));
       cursor: pointer;
-      margin-bottom: 6px;
-      background: var(--vscode-button-background);
+      margin-bottom: 7px;
+      background-color: var(--vscode-button-background);
+      background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0) 100%);
       color: var(--vscode-button-foreground);
+      font-family: inherit;
       font-weight: 600;
       font-size: 12px;
-      box-shadow: 0 1px 2px rgba(0,0,0,0.14);
-      transition: background 0.15s, transform 0.1s;
+      letter-spacing: 0.1px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 2px 6px rgba(0, 0, 0, 0.16);
+      transition: background-color var(--sg-transition), transform var(--sg-transition), box-shadow var(--sg-transition), border-color var(--sg-transition);
     }
     .hero-btn:hover {
-      background: var(--vscode-button-hoverBackground);
+      background-color: var(--vscode-button-hoverBackground);
       transform: translateY(-1px);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 4px 12px rgba(0, 0, 0, 0.22);
     }
     .hero-btn:active {
-      transform: translateY(0);
+      transform: translateY(0) scale(0.99);
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.18);
     }
     .btn-main {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 8px;
+      gap: 7px;
     }
     .btn-svg {
       flex-shrink: 0;
       vertical-align: middle;
     }
     .hero-btn-sub {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
       font-size: 10px;
-      font-weight: normal;
-      opacity: 0.85;
-      margin-top: 2px;
+      font-weight: 400;
+      opacity: 0.86;
+      margin-top: 3px;
+    }
+    .kbd-chip {
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 9px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.16);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      line-height: 1.3;
+    }
+    .kbd-chip-muted {
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 9px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: var(--sg-muted);
+      background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+      border: 1px solid var(--sg-border-subtle);
+      line-height: 1.3;
     }
     .btn-commit-push {
-      background: #0f766e;
+      background-color: #0d7a70;
+      background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.13) 0%, rgba(0, 0, 0, 0.06) 100%);
+      border-color: rgba(20, 184, 166, 0.35);
       color: #ffffff;
     }
     .btn-commit-push:hover {
-      background: #0d9488;
+      background-color: #0f8e82;
+      border-color: rgba(45, 212, 191, 0.5);
     }
     .btn-commit-only {
-      background: var(--vscode-button-secondaryBackground);
-      border: 1px solid var(--vscode-contrastBorder, var(--vscode-panel-border, rgba(128,128,128,0.3)));
-      color: var(--vscode-button-secondaryForeground);
+      background-color: var(--sg-surface-elevated);
+      background-image: none;
+      border: 1px solid var(--vscode-contrastBorder, var(--sg-border));
+      color: var(--vscode-foreground);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
     }
     .btn-commit-only:hover {
-      background: var(--vscode-button-secondaryHoverBackground);
+      background-color: var(--vscode-list-hoverBackground);
+      border-color: var(--sg-border-hover);
+      box-shadow: 0 3px 8px rgba(0, 0, 0, 0.12);
+    }
+    .btn-commit-only .hero-btn-sub {
+      color: var(--sg-muted);
+      opacity: 1;
     }
     .btn-row {
-      display: flex;
-      gap: 6px;
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 7px;
       margin-bottom: 8px;
     }
     .btn-row .hero-btn {
       margin-bottom: 0;
-      flex: 1;
+      padding: 9px 8px;
     }
+
+    /* Quick Cockpit Tool Grid */
     .grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 6px;
-      margin-bottom: 10px;
+      margin-bottom: 11px;
     }
     .grid-btn {
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
+      gap: 3px;
       text-align: center;
-      padding: 7px 5px;
-      border-radius: 5px;
-      background: var(--vscode-editor-background);
+      padding: 8px 6px;
+      border-radius: var(--sg-radius-md);
+      background: var(--sg-surface);
       color: var(--vscode-foreground);
-      border: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, rgba(128,128,128,0.3)));
+      border: 1px solid var(--vscode-contrastBorder, var(--sg-border-subtle));
       cursor: pointer;
+      font-family: inherit;
       font-size: 11px;
       font-weight: 500;
-      transition: all 0.15s;
+      transition: background var(--sg-transition), border-color var(--sg-transition), transform var(--sg-transition), box-shadow var(--sg-transition);
     }
     .grid-btn:hover {
       background: var(--vscode-list-hoverBackground);
       border-color: var(--vscode-focusBorder);
       transform: translateY(-1px);
+      box-shadow: 0 3px 8px rgba(0, 0, 0, 0.1);
+    }
+    .grid-btn:active {
+      transform: translateY(0);
     }
     .grid-btn-full {
       grid-column: span 2;
+      flex-direction: row;
+      justify-content: space-between;
+      padding: 8px 10px;
+    }
+    .grid-btn .btn-svg {
+      opacity: 0.85;
+    }
+    .grid-btn:hover .btn-svg {
+      opacity: 1;
+      color: var(--vscode-textLink-foreground);
     }
 
-    /* Outgoing Commits Section */
-    .outgoing-container {
-      margin: 8px 0;
-      border: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, rgba(128,128,128,0.25)));
-      border-radius: 5px;
-      background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+    /* Luxury Section Cards (Outgoing & Changes) */
+    .section-card {
+      margin: 9px 0;
+      border: 1px solid var(--vscode-contrastBorder, var(--sg-border-subtle));
+      border-radius: var(--sg-radius-md);
+      background: var(--sg-surface);
       overflow: hidden;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
     }
-    .outgoing-header {
+    .section-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 6px 8px;
+      padding: 7px 9px;
       cursor: pointer;
       user-select: none;
-      background: var(--vscode-sideBarSectionHeader-background, rgba(128,128,128,0.08));
-      border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.18));
+      background: color-mix(in srgb, var(--vscode-foreground) 3.5%, transparent);
+      border-bottom: 1px solid var(--sg-border-subtle);
+      transition: background var(--sg-transition);
     }
-    .outgoing-header:hover {
+    .section-header:hover {
       background: var(--vscode-list-hoverBackground);
     }
-    .outgoing-header-left {
+    .section-header-left {
       display: flex;
       align-items: center;
       gap: 6px;
+      min-width: 0;
     }
-    .outgoing-title {
-      font-size: 11px;
-      font-weight: 600;
-      letter-spacing: 0.5px;
-      opacity: 0.9;
+    .chevron {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: transform var(--sg-transition);
+      opacity: 0.65;
     }
-    .outgoing-count-badge {
+    .chevron.collapsed {
+      transform: rotate(-90deg);
+    }
+    .section-title {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.65px;
+      color: var(--sg-muted);
+    }
+    .count-badge {
       font-size: 10px;
-      font-weight: 600;
+      font-weight: 700;
       padding: 1px 6px;
-      border-radius: 10px;
+      border-radius: 99px;
       background: var(--vscode-badge-background);
       color: var(--vscode-badge-foreground);
-      transition: background 0.15s ease;
+      min-width: 18px;
+      text-align: center;
+      transition: background var(--sg-transition), color var(--sg-transition);
     }
-    .outgoing-count-badge.has-outgoing {
+    .count-badge.is-active {
       background: var(--vscode-button-background);
       color: var(--vscode-button-foreground);
     }
-    .outgoing-actions {
+    .section-actions {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 3px;
+    }
+    .header-icon-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--vscode-foreground);
+      opacity: 0.7;
+      padding: 3px 4px;
+      border-radius: 5px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: all var(--sg-transition);
+    }
+    .header-icon-btn:hover {
+      opacity: 1;
+      background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.16));
+      border-color: var(--sg-border-subtle);
+    }
+    .header-icon-btn-success:hover {
+      color: var(--vscode-gitDecoration-untrackedResourceForeground, #10b981);
+      background: rgba(16, 185, 129, 0.14);
+      border-color: rgba(16, 185, 129, 0.3);
+    }
+    .header-icon-btn-danger:hover {
+      color: var(--vscode-gitDecoration-deletedResourceForeground, #ef4444);
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(239, 68, 68, 0.3);
     }
     .outgoing-push-btn {
       background: var(--vscode-button-background);
       color: var(--vscode-button-foreground);
-      border: none;
-      border-radius: 3px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 5px;
       padding: 2px 8px;
-      font-size: 11px;
-      font-weight: 500;
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 600;
       display: inline-flex;
       align-items: center;
       gap: 4px;
       cursor: pointer;
-      transition: background 0.12s ease;
+      transition: background var(--sg-transition), transform var(--sg-transition);
     }
     .outgoing-push-btn:hover {
       background: var(--vscode-button-hoverBackground);
+      transform: translateY(-1px);
     }
-    .outgoing-list {
-      max-height: 180px;
+
+    .outgoing-list, .files-list {
+      max-height: 210px;
       overflow-y: auto;
-      padding: 3px 0;
+      padding: 4px;
     }
-    .outgoing-list.collapsed {
+    .outgoing-list.collapsed, .files-list.collapsed {
       display: none;
     }
-    .empty-outgoing {
-      padding: 10px 8px;
+    .empty-state {
+      padding: 12px 10px;
       font-size: 11px;
-      opacity: 0.65;
+      color: var(--sg-muted);
       text-align: center;
-      font-style: italic;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
     }
+
+    /* Outgoing Commit Row */
     .commit-item {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 4px 8px;
+      padding: 5px 7px;
       font-size: 11px;
-      transition: background 0.1s;
-      gap: 8px;
-      border-radius: 4px;
+      transition: background var(--sg-transition);
+      gap: 7px;
+      border-radius: var(--sg-radius-sm);
     }
     .commit-item:hover {
       background: var(--vscode-list-hoverBackground);
     }
     .commit-item-left {
       display: flex;
-      align-items: baseline;
+      align-items: center;
       gap: 6px;
       min-width: 0;
       flex: 1;
@@ -4208,10 +5194,11 @@ class SmartGitViewProvider {
       font-size: 10px;
       font-weight: 600;
       color: var(--vscode-textLink-foreground);
-      background: rgba(128, 128, 128, 0.14);
-      padding: 1px 4px;
-      border-radius: 3px;
+      background: color-mix(in srgb, var(--vscode-textLink-foreground) 12%, transparent);
+      padding: 1px 5px;
+      border-radius: 4px;
       flex-shrink: 0;
+      cursor: pointer;
     }
     .commit-subject {
       font-weight: 500;
@@ -4222,7 +5209,7 @@ class SmartGitViewProvider {
     }
     .commit-time {
       font-size: 10px;
-      opacity: 0.6;
+      color: var(--sg-muted);
       flex-shrink: 0;
     }
     .commit-actions {
@@ -4232,225 +5219,296 @@ class SmartGitViewProvider {
       flex-shrink: 0;
     }
     .commit-action-btn-undo {
-      background: rgba(184, 134, 11, 0.14);
-      border: 1px solid var(--vscode-editorWarning-foreground, #b8860b);
-      color: var(--vscode-editorWarning-foreground, #b8860b);
-      border-radius: 3px;
+      background: rgba(217, 119, 6, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.4);
+      color: var(--vscode-editorWarning-foreground, #d97706);
+      border-radius: 5px;
       padding: 2px 6px;
+      font-family: inherit;
       font-size: 10px;
       font-weight: 600;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       gap: 3px;
-      transition: all 0.12s ease;
+      transition: background var(--sg-transition), border-color var(--sg-transition);
     }
     .commit-action-btn-undo:hover {
-      background: rgba(184, 134, 11, 0.25);
+      background: rgba(217, 119, 6, 0.24);
+      border-color: rgba(245, 158, 11, 0.65);
     }
 
-    /* Changed Files Section */
-    .changes-container {
-      margin: 8px 0;
-      border: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, rgba(128,128,128,0.25)));
-      border-radius: 5px;
-      background: var(--vscode-sideBar-background, var(--vscode-editor-background));
-      overflow: hidden;
-    }
-    .changes-header {
+    /* Safety Guard Banner Strip */
+    .safety-guard-strip {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 6px 8px;
-      cursor: pointer;
-      user-select: none;
-      background: var(--vscode-sideBarSectionHeader-background, rgba(128,128,128,0.08));
-      border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.18));
+      gap: 7px;
+      padding: 6px 9px;
+      font-size: 11px;
+      background: rgba(217, 119, 6, 0.11);
+      border-bottom: 1px solid var(--sg-border-subtle);
+      border-left: 3px solid var(--vscode-editorWarning-foreground, #d97706);
     }
-    .changes-header:hover {
-      background: var(--vscode-list-hoverBackground);
+    .safety-guard-strip.is-critical {
+      background: rgba(220, 38, 38, 0.11);
+      border-left-color: var(--vscode-editorError-foreground, #ef4444);
     }
-    .changes-header-left {
+    .safety-guard-left {
       display: flex;
       align-items: center;
       gap: 6px;
+      min-width: 0;
+      flex: 1;
     }
-    .chevron {
-      font-size: 10px;
-      transition: transform 0.15s ease;
-      display: inline-block;
-      opacity: 0.7;
+    .safety-guard-icon {
+      flex-shrink: 0;
+      color: var(--vscode-editorWarning-foreground, #d97706);
     }
-    .chevron.collapsed {
-      transform: rotate(-90deg);
+    .safety-guard-strip.is-critical .safety-guard-icon {
+      color: var(--vscode-editorError-foreground, #ef4444);
     }
-    .changes-title {
+    .safety-guard-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 600;
       font-size: 11px;
-      font-weight: 600;
-      letter-spacing: 0.5px;
-      opacity: 0.9;
+      color: var(--vscode-foreground);
     }
-    .changes-count-badge {
+    .safety-guard-btn {
+      background: rgba(217, 119, 6, 0.18);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: var(--vscode-editorWarning-foreground, #d97706);
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-family: inherit;
       font-size: 10px;
       font-weight: 600;
-      padding: 1px 6px;
-      border-radius: 10px;
-      background: var(--vscode-button-background);
-      color: var(--vscode-button-foreground);
-    }
-    .changes-action-btn {
-      font-size: 13px;
-      opacity: 0.75;
-      padding: 2px 5px;
-      border-radius: 3px;
       cursor: pointer;
+      flex-shrink: 0;
+      transition: background var(--sg-transition), transform var(--sg-transition);
     }
-    .changes-action-btn:hover {
-      opacity: 1;
-      background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.16));
+    .safety-guard-btn:hover {
+      background: rgba(217, 119, 6, 0.3);
+      transform: translateY(-1px);
     }
-    .changes-action-btn-danger:hover {
-      color: var(--vscode-gitDecoration-deletedResourceForeground, #d13438);
-      background: rgba(209, 52, 56, 0.15);
+    .safety-guard-strip.is-critical .safety-guard-btn {
+      background: rgba(220, 38, 38, 0.16);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: var(--vscode-editorError-foreground, #ef4444);
     }
-    .changes-action-btn-success:hover {
-      color: var(--vscode-gitDecoration-untrackedResourceForeground, #2e8b57);
-      background: rgba(46, 139, 87, 0.15);
+    .safety-guard-strip.is-critical .safety-guard-btn:hover {
+      background: rgba(220, 38, 38, 0.28);
     }
-    .files-list {
-      max-height: 180px;
-      overflow-y: auto;
-      padding: 3px 0;
-    }
-    .files-list.collapsed {
-      display: none;
-    }
+
+    /* Changed File Row with Hover-Reveal Action Dock */
     .file-item {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 4px 8px;
+      padding: 5px 7px;
       cursor: pointer;
-      font-size: 11px;
-      transition: background 0.1s;
-      gap: 8px;
-      border-radius: 4px;
+      font-size: 11.5px;
+      transition: background var(--sg-transition);
+      gap: 6px;
+      border-radius: var(--sg-radius-sm);
     }
     .file-item:hover {
       background: var(--vscode-list-hoverBackground);
     }
     .file-info {
       display: flex;
-      align-items: baseline;
+      align-items: center;
       gap: 6px;
       min-width: 0;
       flex: 1;
       overflow: hidden;
       white-space: nowrap;
-      cursor: pointer;
     }
-    .file-info:hover .file-name {
-      text-decoration: underline;
-      color: var(--vscode-textLink-foreground);
+    .staged-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--vscode-gitDecoration-untrackedResourceForeground, #10b981);
+      box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.2);
     }
     .file-name {
       font-weight: 500;
       color: var(--vscode-foreground);
       overflow: hidden;
       text-overflow: ellipsis;
+      flex-shrink: 0;
+      max-width: 65%;
+    }
+    .file-info:hover .file-name {
+      color: var(--vscode-textLink-foreground);
     }
     .file-path {
       font-size: 10px;
-      opacity: 0.6;
+      color: var(--sg-muted);
       overflow: hidden;
       text-overflow: ellipsis;
+      min-width: 0;
     }
-    .file-actions {
+    .risk-pill {
+      font-size: 9px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 99px;
+      flex-shrink: 0;
+      cursor: pointer;
+      background: rgba(217, 119, 6, 0.14);
+      color: var(--vscode-editorWarning-foreground, #d97706);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      transition: opacity var(--sg-transition), transform var(--sg-transition);
+    }
+    .risk-pill:hover {
+      opacity: 0.9;
+      transform: scale(1.03);
+    }
+    .risk-pill-critical {
+      background: rgba(220, 38, 38, 0.14);
+      color: var(--vscode-editorError-foreground, #ef4444);
+      border-color: rgba(239, 68, 68, 0.42);
+    }
+    .file-right {
       display: flex;
       align-items: center;
-      gap: 3px;
+      gap: 4px;
       flex-shrink: 0;
+    }
+    .file-actions {
+      display: none;
+      align-items: center;
+      gap: 2px;
+      padding: 1px 2px;
+      border-radius: 5px;
+      background: color-mix(in srgb, var(--vscode-editor-background) 80%, transparent);
+      border: 1px solid var(--sg-border-subtle);
+    }
+    .file-item:hover .file-actions,
+    .file-item:focus-within .file-actions {
+      display: flex;
     }
     .file-action-btn {
       background: transparent;
       border: 1px solid transparent;
       color: var(--vscode-foreground);
-      opacity: 0.7;
+      opacity: 0.78;
       cursor: pointer;
-      padding: 2px 4px;
-      border-radius: 3px;
+      padding: 3px 4px;
+      border-radius: 4px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      transition: all 0.12s ease;
+      transition: all var(--sg-transition);
     }
     .file-action-btn:hover {
       opacity: 1;
-      background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.16));
-      border-color: var(--vscode-panel-border, rgba(128,128,128,0.25));
+      background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.2));
     }
     .file-action-btn-staged {
-      color: var(--vscode-gitDecoration-untrackedResourceForeground, #2e8b57);
-      opacity: 0.95;
+      color: var(--vscode-gitDecoration-untrackedResourceForeground, #10b981);
+      opacity: 1;
     }
     .file-action-btn-staged:hover {
-      color: var(--vscode-gitDecoration-deletedResourceForeground, #d13438);
-      background: rgba(209, 52, 56, 0.15);
-      border-color: rgba(209, 52, 56, 0.3);
+      color: var(--vscode-gitDecoration-deletedResourceForeground, #ef4444);
+      background: rgba(239, 68, 68, 0.15);
     }
     .file-action-btn-stage:hover {
-      color: var(--vscode-gitDecoration-untrackedResourceForeground, #2e8b57);
-      background: rgba(46, 139, 87, 0.15);
-      border-color: rgba(46, 139, 87, 0.3);
+      color: var(--vscode-gitDecoration-untrackedResourceForeground, #10b981);
+      background: rgba(16, 185, 129, 0.15);
     }
     .file-action-btn-discard:hover {
-      color: var(--vscode-gitDecoration-deletedResourceForeground, #d13438);
-      background: rgba(209, 52, 56, 0.15);
-      border-color: rgba(209, 52, 56, 0.3);
+      color: var(--vscode-gitDecoration-deletedResourceForeground, #ef4444);
+      background: rgba(239, 68, 68, 0.15);
+    }
+    .file-action-btn-ignore:hover {
+      color: var(--vscode-editorWarning-foreground, #d97706);
+      background: rgba(217, 119, 6, 0.16);
+    }
+    .file-action-btn-folder:hover {
+      color: var(--vscode-textLink-foreground, #3b82f6);
+      background: rgba(59, 130, 246, 0.15);
     }
     .status-badge {
-      font-size: 11px;
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 10.5px;
       font-weight: 700;
-      padding: 0 4px;
-      border-radius: 2px;
+      width: 18px;
+      height: 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 4px;
       flex-shrink: 0;
       cursor: pointer;
+      transition: opacity var(--sg-transition);
     }
     .status-badge:hover {
       opacity: 0.8;
-      text-decoration: underline;
     }
-    .status-m { color: var(--vscode-gitDecoration-modifiedResourceForeground, #b07d2b); }
-    .status-u, .status-a { color: var(--vscode-gitDecoration-untrackedResourceForeground, #2e8b57); }
-    .status-d { color: var(--vscode-gitDecoration-deletedResourceForeground, #d13438); }
-    .status-r { color: var(--vscode-gitDecoration-untrackedResourceForeground, #2e8b57); }
-    .empty-changes {
-      font-size: 11px;
-      opacity: 0.65;
-      font-style: italic;
-      padding: 8px 10px;
+    .status-m {
+      color: var(--vscode-gitDecoration-modifiedResourceForeground, #d97706);
+      background: rgba(217, 119, 6, 0.12);
+    }
+    .status-u, .status-a {
+      color: var(--vscode-gitDecoration-untrackedResourceForeground, #10b981);
+      background: rgba(16, 185, 129, 0.12);
+    }
+    .status-d {
+      color: var(--vscode-gitDecoration-deletedResourceForeground, #ef4444);
+      background: rgba(239, 68, 68, 0.12);
+    }
+    .status-r {
+      color: var(--vscode-gitDecoration-untrackedResourceForeground, #10b981);
+      background: rgba(16, 185, 129, 0.12);
     }
 
+    /* Bottom Cockpit Status Dock */
     .status-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-size: 10px;
-      opacity: 0.85;
-      padding-top: 7px;
-      border-top: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.25));
+      font-size: 10.5px;
+      color: var(--sg-muted);
+      padding-top: 9px;
+      margin-top: 2px;
+      border-top: 1px solid var(--sg-border-subtle);
       flex-wrap: wrap;
-      gap: 4px;
+      gap: 6px;
     }
-    .status-item {
+    .status-group {
       display: flex;
       align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
       gap: 4px;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: color-mix(in srgb, var(--vscode-foreground) 4%, transparent);
+      border: 1px solid transparent;
+      transition: all var(--sg-transition);
+    }
+    .status-chip strong {
+      color: var(--vscode-foreground);
+      font-weight: 600;
     }
     .clickable {
       cursor: pointer;
     }
     .clickable:hover {
+      background: var(--vscode-list-hoverBackground);
+      border-color: var(--sg-border-subtle);
+      color: var(--vscode-textLink-foreground);
+    }
+    .clickable:hover strong {
       color: var(--vscode-textLink-foreground);
     }
     .outgoing-pill-text {
@@ -4464,49 +5522,61 @@ class SmartGitViewProvider {
   <div class="header-bar">
     <div class="brand-group">
       ${iconUri ? `<img src="${iconUri}" class="brand-icon" id="brandIcon" alt="Logo" title="Smart Commit Generator AI — Click for Quick Menu" />` : ""}
-      <div class="pill" id="providerPill" title="Click to switch AI engine">
-        <span>AI:</span> <strong id="providerText">Gemini (Free)</strong> &#9662;
+      <div class="pill" id="providerPill" title="Click to switch active AI engine">
+        <span class="pill-dot"></span>
+        <span class="pill-label">AI</span>
+        <span class="pill-value" id="providerText">Gemini (Free)</span>
+        <svg class="pill-chevron" width="10" height="10" viewBox="0 0 16 16" fill="currentColor"><path d="M4.427 6.427l3.396 3.396a.25.25 0 0 0 .354 0l3.396-3.396A.25.25 0 0 0 11.396 6H4.604a.25.25 0 0 0-.177.427z"/></svg>
       </div>
     </div>
     <div class="pill pill-safe" id="modePill" title="Click to toggle Safe / Fast Mode">
       <span class="pill-icon" id="modeIcon">
-        <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0c-.3 0-.6.1-.8.3L1.7 3.5C1.3 3.8 1 4.3 1 4.8v4.5c0 4.2 3.1 6.5 6.6 6.7h.8c3.5-.2 6.6-2.5 6.6-6.7V4.8c0-.5-.3-1-.7-1.3L8.8.3C8.6.1 8.3 0 8 0zm0 1.5l5 2.5v5.3c0 3.2-2.3 5-5 5.2-2.7-.2-5-2-5-5.2V4l5-2.5z"/></svg>
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0c-.3 0-.6.1-.8.3L1.7 3.5C1.3 3.8 1 4.3 1 4.8v4.5c0 4.2 3.1 6.5 6.6 6.7h.8c3.5-.2 6.6-2.5 6.6-6.7V4.8c0-.5-.3-1-.7-1.3L8.8.3C8.6.1 8.3 0 8 0zm0 1.5l5 2.5v5.3c0 3.2-2.3 5-5 5.2-2.7-.2-5-2-5-5.2V4l5-2.5z"/></svg>
       </span>
       <span id="modeText">Safe Mode</span>
     </div>
   </div>
 
-  <div class="commit-box-container">
-    <textarea class="commit-textarea" id="commitText" placeholder="Click 'Generate Commit Message' below, or type your message here..."></textarea>
+  <div class="composer-card">
+    <textarea class="commit-textarea" id="commitText" placeholder="Click 'Generate Commit Message' below, or draft your commit message here..."></textarea>
     <div class="commit-box-footer">
-      <span id="charCount">0 characters</span>
-      <span class="clear-link" id="btnClear">Clear</span>
+      <div class="composer-meta">
+        <span id="charCount">0 characters</span>
+        <span id="headerLenIndicator" style="display:none;"></span>
+      </div>
+      <div class="composer-links">
+        <button type="button" class="micro-link" id="btnCopyCommit" title="Copy commit message">Copy</button>
+        <button type="button" class="micro-link" id="btnClear" title="Clear commit message">Clear</button>
+      </div>
     </div>
   </div>
 
-  <button class="hero-btn" id="btnGenerate">
+  <button type="button" class="hero-btn" id="btnGenerate">
     <div class="btn-main">
-      <svg class="btn-svg" viewBox="0 0 16 16" width="17" height="17" fill="currentColor">
+      <svg class="btn-svg" viewBox="0 0 16 16" width="15" height="15" fill="currentColor">
         <path d="M8 0.5l2 4.5 4.5 2-4.5 2-2 4.5-2-4.5-4.5-2 4.5-2 2-4.5zM13.5 10.5l1 2 2 1-2 1-1 2-1-2-2-1 2-1 1-2z"/>
       </svg>
       <span>Generate Commit Message</span>
     </div>
-    <span class="hero-btn-sub">Inspects staged diff &bull; Conventional Commits (Ctrl+Alt+G)</span>
+    <span class="hero-btn-sub">
+      <span>Smart diff &amp; Conventional Commits</span>
+      <span class="kbd-chip">Ctrl+Alt+G</span>
+    </span>
   </button>
 
   <div class="btn-row">
-    <button class="hero-btn btn-commit-push" id="btnCommitAndPush" title="Stages, commits and pushes to remote">
+    <button type="button" class="hero-btn btn-commit-push" id="btnCommitAndPush" title="Runs safety guard, stages, commits and pushes to remote">
       <div class="btn-main">
-        <svg class="btn-svg" viewBox="0 0 16 16" width="17" height="17" fill="currentColor">
+        <svg class="btn-svg" viewBox="0 0 16 16" width="15" height="15" fill="currentColor">
           <path d="M8 1l4 4.2h-2.8V10H6.8V5.2H4L8 1zM2 11h12c1.1 0 2 .9 2 2s-.9 2-2 2H2c-1.1 0-2-.9-2-2s.9-2 2-2z"/>
         </svg>
-        <span>Commit & Push</span>
+        <span>Commit &amp; Push</span>
       </div>
-      <span class="hero-btn-sub">1-Click Push (Ctrl+Alt+P)</span>
+      <span class="hero-btn-sub"><span class="kbd-chip">Ctrl+Alt+P</span></span>
     </button>
-    <button class="hero-btn btn-commit-only" id="btnCommitOnly" title="Commits locally without pushing">
+    <button type="button" class="hero-btn btn-commit-only" id="btnCommitOnly" title="Runs safety guard and commits locally without pushing">
       <div class="btn-main">
-        <svg class="btn-svg" viewBox="0 0 16 16" width="17" height="17" fill="currentColor">
+        <svg class="btn-svg" viewBox="0 0 16 16" width="15" height="15" fill="currentColor">
           <path d="M8 2.5a5.5 5.5 0 0 0-5.3 4H0.5v2.5h2.2a5.5 5.5 0 0 0 10.6 0h2.2V6.5h-2.2a5.5 5.5 0 0 0-5.3-4zm-1 7.2l-2.6-2.6 1.4-1.4 1.2 1.2 3.4-3.4 1.4 1.4-4.8 4.8z"/>
         </svg>
         <span>Commit Only</span>
@@ -4516,22 +5586,22 @@ class SmartGitViewProvider {
   </div>
 
   <div class="grid">
-    <div class="grid-btn" id="btnSync">
+    <button type="button" class="grid-btn" id="btnSync" title="Dry-run conflict & security check before merging into target branch">
       <div class="btn-main">
-        <svg class="btn-svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <svg class="btn-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="4" cy="3.5" r="1.8"/>
           <circle cx="4" cy="12.5" r="1.8"/>
           <circle cx="12" cy="7.5" r="1.8"/>
           <path d="M4 5.3v5.4"/>
           <path d="M4 9.5c2.5 0 5-.8 6.2-2"/>
         </svg>
-        <span>Safe Sync to Branch</span>
+        <span>Safe Sync</span>
       </div>
-      <span style="font-size:9px; opacity:0.75; margin-top:2px;">(Ctrl+Alt+S)</span>
-    </div>
-    <div class="grid-btn" id="btnPR">
+      <span class="kbd-chip-muted">Ctrl+Alt+S</span>
+    </button>
+    <button type="button" class="grid-btn" id="btnPR" title="Generate GitHub Markdown PR summary and copy to clipboard">
       <div class="btn-main">
-        <svg class="btn-svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <svg class="btn-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="4" cy="3.5" r="1.8"/>
           <circle cx="4" cy="12.5" r="1.8"/>
           <circle cx="12" cy="12.5" r="1.8"/>
@@ -4539,81 +5609,105 @@ class SmartGitViewProvider {
           <path d="M12 10.7V7c0-1.7-1.3-3-3-3H6.8"/>
           <path d="M8.2 2.5L6.5 4l1.7 1.5"/>
         </svg>
-        <span>Draft PR Description</span>
+        <span>Draft PR</span>
       </div>
-      <span style="font-size:9px; opacity:0.75; margin-top:2px;">Clipboard</span>
-    </div>
-    <div class="grid-btn grid-btn-full" id="btnCompare">
+      <span class="kbd-chip-muted">Clipboard</span>
+    </button>
+    <button type="button" class="grid-btn grid-btn-full" id="btnCompare" title="Compare working branch against target branch & analyze conflicts">
       <div class="btn-main">
-        <svg class="btn-svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+        <svg class="btn-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
           <rect x="2" y="2.5" width="5" height="11" rx="1.5"/>
           <rect x="9" y="2.5" width="5" height="11" rx="1.5"/>
           <line x1="4" y1="5.5" x2="5" y2="5.5"/>
           <line x1="11" y1="5.5" x2="12" y2="5.5"/>
         </svg>
-        <span>Compare Branches & Conflict Advisor (Ctrl+Alt+C)</span>
+        <span>Compare Branches &amp; Conflict Advisor</span>
       </div>
-    </div>
+      <span class="kbd-chip-muted">Ctrl+Alt+C</span>
+    </button>
   </div>
 
-  <!-- Outgoing Commits Section (Waiting to Push) -->
-  <div class="outgoing-container" id="outgoingContainer">
-    <div class="outgoing-header" id="outgoingToggle" title="Click to toggle outgoing commits list">
-      <div class="outgoing-header-left">
-        <span class="chevron" id="outgoingChevron">&#9662;</span>
-        <span class="outgoing-title">OUTGOING COMMITS</span>
-        <span class="outgoing-count-badge" id="outgoingCountBadge">0</span>
+  <!-- Outgoing Commits Section -->
+  <div class="section-card" id="outgoingContainer">
+    <div class="section-header" id="outgoingToggle" title="Click to toggle outgoing commits list">
+      <div class="section-header-left">
+        <span class="chevron" id="outgoingChevron">
+          <svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor"><path d="M4.427 6.427l3.396 3.396a.25.25 0 0 0 .354 0l3.396-3.396A.25.25 0 0 0 11.396 6H4.604a.25.25 0 0 0-.177.427z"/></svg>
+        </span>
+        <span class="section-title">OUTGOING</span>
+        <span class="count-badge" id="outgoingCountBadge">0</span>
       </div>
-      <div class="outgoing-actions">
-        <button class="outgoing-push-btn" id="btnPushOutgoing" title="Push pending commits to remote" style="display:none;">
+      <div class="section-actions">
+        <button type="button" class="outgoing-push-btn" id="btnPushOutgoing" title="Push pending commits to remote" style="display:none;">
           <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor">
             <path d="M8 1l4 4.2h-2.8V10H6.8V5.2H4L8 1zM2 11h12c1.1 0 2 .9 2 2s-.9 2-2 2H2c-1.1 0-2-.9-2-2s.9-2 2-2z"/>
           </svg>
           <span id="btnPushOutgoingText">Push</span>
         </button>
-        <span class="changes-action-btn" id="btnRefreshOutgoing" title="Refresh outgoing commits">&#8635;</span>
+        <button type="button" class="header-icon-btn" id="btnRefreshOutgoing" title="Refresh outgoing commits">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M13.45 2.55a7 7 0 1 0 1.4 8.2.75.75 0 0 0-1.38-.58A5.5 5.5 0 1 1 12.37 3.63L10.5 5.5h4.75V.75l-1.8 1.8z"/></svg>
+        </button>
       </div>
     </div>
     <div class="outgoing-list" id="outgoingList">
-      <div class="empty-outgoing">✓ All commits pushed to remote</div>
+      <div class="empty-state">All commits synced with remote</div>
     </div>
   </div>
 
-  <!-- Changed Files List -->
-  <div class="changes-container" id="changesContainer">
-    <div class="changes-header" id="changesToggle" title="Click to toggle changed files list">
-      <div class="changes-header-left">
-        <span class="chevron" id="changesChevron">&#9662;</span>
-        <span class="changes-title">CHANGES</span>
-        <span class="changes-count-badge" id="changesCountBadge">0</span>
+  <!-- Changed Files Section -->
+  <div class="section-card" id="changesContainer">
+    <div class="section-header" id="changesToggle" title="Click to toggle changed files list">
+      <div class="section-header-left">
+        <span class="chevron" id="changesChevron">
+          <svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor"><path d="M4.427 6.427l3.396 3.396a.25.25 0 0 0 .354 0l3.396-3.396A.25.25 0 0 0 11.396 6H4.604a.25.25 0 0 0-.177.427z"/></svg>
+        </span>
+        <span class="section-title">CHANGES</span>
+        <span class="count-badge" id="changesCountBadge">0</span>
       </div>
-      <div class="changes-actions">
-        <span class="changes-action-btn changes-action-btn-success" id="btnStageAll" title="Stage All Changes (Accept All)">
+      <div class="section-actions">
+        <button type="button" class="header-icon-btn header-icon-btn-success" id="btnStageAll" title="Stage All Changes">
           <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 2a.75.75 0 0 1 .75.75v4.5h4.5a.75.75 0 0 1 0 1.5h-4.5v4.5a.75.75 0 0 1-1.5 0v-4.5h-4.5a.75.75 0 0 1 0-1.5h4.5v-4.5A.75.75 0 0 1 8 2z"/></svg>
-        </span>
-        <span class="changes-action-btn changes-action-btn-danger" id="btnDiscardAll" title="Discard All Changes...">
+        </button>
+        <button type="button" class="header-icon-btn header-icon-btn-danger" id="btnDiscardAll" title="Discard All Changes...">
           <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 3.5a.75.75 0 0 0-1.28-.53l-3 3a.75.75 0 0 0 0 1.06l3 3a.75.75 0 0 0 1.28-.53V7.75h4.75a4.5 4.5 0 0 1 4.5 4.5v.75a.75.75 0 0 0 1.5 0v-.75a6 6 0 0 0-6-6H4.5V3.5z"/></svg>
-        </span>
-        <span class="changes-action-btn" id="btnRefreshFiles" title="Refresh changed files">&#8635;</span>
+        </button>
+        <button type="button" class="header-icon-btn" id="btnRefreshFiles" title="Refresh changed files">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M13.45 2.55a7 7 0 1 0 1.4 8.2.75.75 0 0 0-1.38-.58A5.5 5.5 0 1 1 12.37 3.63L10.5 5.5h4.75V.75l-1.8 1.8z"/></svg>
+        </button>
       </div>
     </div>
+    <div class="safety-guard-strip" id="safetyGuardStrip" style="display:none;">
+      <div class="safety-guard-left">
+        <svg class="safety-guard-icon" width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+          <path d="M8 0c-.3 0-.6.1-.8.3L1.7 3.5C1.3 3.8 1 4.3 1 4.8v4.5c0 4.2 3.1 6.5 6.6 6.7h.8c3.5-.2 6.6-2.5 6.6-6.7V4.8c0-.5-.3-1-.7-1.3L8.8.3C8.6.1 8.3 0 8 0zm-.75 4.25h1.5v4.5h-1.5v-4.5zm0 6h1.5v1.5h-1.5v-1.5z"/>
+        </svg>
+        <span class="safety-guard-text" id="safetyGuardText"></span>
+      </div>
+      <button type="button" class="safety-guard-btn" id="btnReviewRisky" title="Review flagged files and add to .gitignore">Review</button>
+    </div>
     <div class="files-list" id="filesList">
-      <div class="empty-changes">No uncommitted changes</div>
+      <div class="empty-state">Working tree clean</div>
     </div>
   </div>
 
   <div class="status-bar">
-    <div class="status-item clickable" id="repoInfo" title="Click to switch active repository">
-      <span>Repo:</span> <strong id="repoName">...</strong>
+    <div class="status-group">
+      <div class="status-chip clickable" id="repoInfo" title="Click to switch active repository">
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" style="opacity:0.7;"><path d="M2 2.5A2.5 2.5 0 0 1 4.5 0h8.75a.75.75 0 0 1 .75.75v12.5a.75.75 0 0 1-.75.75h-2.5a.75.75 0 1 1 0-1.5h1.75v-2h-8a1 1 0 0 0-.714 1.7.75.75 0 0 1-1.072 1.05A2.495 2.495 0 0 1 2 11.5v-9zm10.5-1V9h-8c-.356 0-.694.074-1 .208V2.5a1 1 0 0 1 1-1h8z"/></svg>
+        <strong id="repoName">...</strong>
+      </div>
+      <div class="status-chip clickable" id="branchInfo" title="Click to switch or checkout branch">
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" style="opacity:0.7;"><path d="M11.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5zm-2.25.75a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.492 2.492 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25zM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5zM3.5 3.25a.75.75 0 1 1 1.5 0 .75.75 0 0 1-1.5 0z"/></svg>
+        <strong id="branchName">main</strong>
+      </div>
     </div>
-    <div class="status-item clickable" id="branchInfo" title="Click to switch or checkout branch">
-      <span>Branch:</span> <strong id="branchName">main</strong>
-    </div>
-    <div class="status-item clickable" id="outgoingInfo" title="Commits waiting to be pushed (Click to push to remote)">
-      <span id="outgoingText" class="outgoing-pill-text">↑ 0 to push</span>
-    </div>
-    <div class="status-item" id="stagingInfo" title="Staged and unstaged changes">
-      <span id="stagedText">0 staged</span> &bull; <span id="unstagedText">0 modified</span>
+    <div class="status-group">
+      <div class="status-chip clickable" id="outgoingInfo" title="Commits waiting to be pushed (Click to push to remote)" style="display:none;">
+        <span id="outgoingText" class="outgoing-pill-text"></span>
+      </div>
+      <div class="status-chip" id="stagingInfo" title="Staged and modified files">
+        <span id="stagedText">0 staged</span> &bull; <span id="unstagedText">0 modified</span>
+      </div>
     </div>
   </div>
 
@@ -4621,15 +5715,33 @@ class SmartGitViewProvider {
     const vscode = acquireVsCodeApi();
     const textarea = document.getElementById('commitText');
     const charCount = document.getElementById('charCount');
+    const headerLenIndicator = document.getElementById('headerLenIndicator');
 
     function updateChars() {
-      const len = textarea.value.length;
-      charCount.textContent = len + ' character' + (len === 1 ? '' : 's');
+      const val = textarea.value || '';
+      const len = val.length;
+      charCount.textContent = len + ' char' + (len === 1 ? '' : 's');
+      if (headerLenIndicator) {
+        const firstLineLen = val.split(/\\r?\\n/)[0].length;
+        if (firstLineLen > 72) {
+          headerLenIndicator.textContent = 'Header: ' + firstLineLen + '/72';
+          headerLenIndicator.className = 'header-limit-warn';
+          headerLenIndicator.style.display = 'inline';
+        } else {
+          headerLenIndicator.style.display = 'none';
+        }
+      }
     }
 
     textarea.addEventListener('input', () => {
       updateChars();
       vscode.postMessage({ command: 'updateCommitText', text: textarea.value });
+    });
+
+    document.getElementById('btnCopyCommit').addEventListener('click', () => {
+      if (textarea.value) {
+        vscode.postMessage({ command: 'copyText', text: textarea.value });
+      }
     });
 
     document.getElementById('btnClear').addEventListener('click', () => {
@@ -4688,23 +5800,25 @@ class SmartGitViewProvider {
 
       badge.textContent = currentOutgoing.length;
       if (currentOutgoing.length > 0) {
-        badge.classList.add('has-outgoing');
+        badge.classList.add('is-active');
         btnPush.style.display = 'inline-flex';
         btnPushText.textContent = 'Push (' + currentOutgoing.length + ')';
         if (outgoingText && outgoingInfo) {
           outgoingText.textContent = '↑ ' + currentOutgoing.length + ' to push';
           outgoingText.style.display = 'inline';
+          outgoingInfo.style.display = 'inline-flex';
         }
       } else {
-        badge.classList.remove('has-outgoing');
+        badge.classList.remove('is-active');
         btnPush.style.display = 'none';
         if (outgoingText && outgoingInfo) {
           outgoingText.style.display = 'none';
+          outgoingInfo.style.display = 'none';
         }
       }
 
       if (!currentOutgoing || currentOutgoing.length === 0) {
-        list.innerHTML = '<div class="empty-outgoing">✓ All commits pushed to remote</div>';
+        list.innerHTML = '<div class="empty-state">All commits synced with remote</div>';
         return;
       }
 
@@ -4720,7 +5834,6 @@ class SmartGitViewProvider {
         hashSpan.className = 'commit-hash';
         hashSpan.textContent = commit.shortHash || (commit.hash ? commit.hash.substring(0, 7) : 'commit');
         hashSpan.title = 'Commit ' + (commit.hash || '') + ' (Click to copy)';
-        hashSpan.style.cursor = 'pointer';
         hashSpan.addEventListener('click', (e) => {
           e.stopPropagation();
           vscode.postMessage({ command: 'copyText', text: commit.hash || commit.shortHash || '' });
@@ -4746,8 +5859,9 @@ class SmartGitViewProvider {
 
         if (idx === 0) {
           const btnUndo = document.createElement('button');
+          btnUndo.type = 'button';
           btnUndo.className = 'commit-action-btn-undo';
-          btnUndo.title = 'Undo this commit (soft reset) — moves files back to staged & restores message in editor to edit or regenerate with AI';
+          btnUndo.title = 'Undo this commit (soft reset) — moves files back to staged & restores message to edit or regenerate';
           btnUndo.innerHTML = '<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 3.5a.75.75 0 0 0-1.28-.53l-3 3a.75.75 0 0 0 0 1.06l3 3a.75.75 0 0 0 1.28-.53V7.75h4.75a4.5 4.5 0 0 1 4.5 4.5v.75a.75.75 0 0 0 1.5 0v-.75a6 6 0 0 0-6-6H4.5V3.5z"/></svg><span>Undo</span>';
           btnUndo.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -4757,6 +5871,7 @@ class SmartGitViewProvider {
         }
 
         const btnCopy = document.createElement('button');
+        btnCopy.type = 'button';
         btnCopy.className = 'file-action-btn';
         btnCopy.title = 'Copy commit message';
         btnCopy.innerHTML = '<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5A1.75 1.75 0 0 1 5 6.75v1.5A1.75 1.75 0 0 1 3.25 10h-1.5A1.75 1.75 0 0 1 0 8.25v-1.5zm11 0c0-.966.784-1.75 1.75-1.75h1.5A1.75 1.75 0 0 1 16 6.75v1.5A1.75 1.75 0 0 1 14.25 10h-1.5A1.75 1.75 0 0 1 11 8.25v-1.5z"/><path d="M5 2.75C5 1.784 5.784 1 6.75 1h2.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 9.25 15h-2.5A1.75 1.75 0 0 1 5 13.25V2.75z"/></svg>';
@@ -4777,7 +5892,7 @@ class SmartGitViewProvider {
     const outgoingChevron = document.getElementById('outgoingChevron');
     if (outgoingToggle) {
       outgoingToggle.addEventListener('click', (e) => {
-        if (e.target.id === 'btnPushOutgoing' || e.target.closest('#btnPushOutgoing') || e.target.id === 'btnRefreshOutgoing') return;
+        if (e.target.closest('.section-actions')) return;
         outgoingList.classList.toggle('collapsed');
         outgoingChevron.classList.toggle('collapsed');
       });
@@ -4806,23 +5921,42 @@ class SmartGitViewProvider {
       });
     }
 
-    // Files List rendering
+    // Files List rendering (clean hover-reveal action dock + Reveal in File Explorer)
     let currentFiles = [];
     function renderFiles(files) {
       currentFiles = files || [];
       const list = document.getElementById('filesList');
       const badge = document.getElementById('changesCountBadge');
+      const guardStrip = document.getElementById('safetyGuardStrip');
+      const guardText = document.getElementById('safetyGuardText');
+
       badge.textContent = currentFiles.length;
-      if (currentFiles.length === 0) {
-        badge.style.background = 'var(--vscode-badge-background)';
-        badge.style.color = 'var(--vscode-badge-foreground)';
-      } else {
-        badge.style.background = 'var(--vscode-button-background)';
-        badge.style.color = 'var(--vscode-button-foreground)';
+      badge.classList.toggle('is-active', currentFiles.length > 0);
+
+      const riskyFiles = currentFiles.filter(f => f.risk);
+      if (guardStrip && guardText) {
+        if (riskyFiles.length > 0) {
+          const hasCritical = riskyFiles.some(f => f.risk.severity === 'critical');
+          guardStrip.style.display = 'flex';
+          guardStrip.classList.toggle('is-critical', hasCritical);
+          if (hasCritical) {
+            const secretCount = riskyFiles.filter(f => f.risk.severity === 'critical').length;
+            guardText.textContent = secretCount === 1
+              ? '1 secret/private file detected'
+              : secretCount + ' secret/private files detected';
+          } else {
+            guardText.textContent = riskyFiles.length === 1
+              ? '1 file may not belong in Git'
+              : riskyFiles.length + ' files may not belong in Git';
+          }
+          guardStrip.title = riskyFiles.map(f => f.relPath + ' (' + f.risk.reason + ')').join('\\n');
+        } else {
+          guardStrip.style.display = 'none';
+        }
       }
 
       if (!currentFiles || currentFiles.length === 0) {
-        list.innerHTML = '<div class="empty-changes">No uncommitted changes</div>';
+        list.innerHTML = '<div class="empty-state">Working tree clean</div>';
         return;
       }
 
@@ -4833,22 +5967,44 @@ class SmartGitViewProvider {
 
         const info = document.createElement('div');
         info.className = 'file-info';
-        info.title = 'Click to open ' + file.fileName + ' in editor';
+        info.title = file.relPath + ' — Click to open in editor';
+
+        if (file.isStaged) {
+          const stagedDot = document.createElement('span');
+          stagedDot.className = 'staged-dot';
+          stagedDot.title = 'Staged for commit';
+          info.appendChild(stagedDot);
+        }
 
         const nameSpan = document.createElement('span');
         nameSpan.className = 'file-name';
         nameSpan.textContent = file.fileName;
-
-        const pathSpan = document.createElement('span');
-        pathSpan.className = 'file-path';
-        pathSpan.textContent = file.dirName;
-
         info.appendChild(nameSpan);
+
         if (file.dirName) {
+          const pathSpan = document.createElement('span');
+          pathSpan.className = 'file-path';
+          pathSpan.textContent = file.dirName;
           info.appendChild(pathSpan);
         }
 
-        // Clicking file name/path opens the file directly in editor!
+        if (file.risk) {
+          const riskPill = document.createElement('span');
+          riskPill.className = 'risk-pill' + (file.risk.severity === 'critical' ? ' risk-pill-critical' : '');
+          riskPill.textContent = file.risk.badge || 'Risk';
+          riskPill.title = file.risk.reason + ' — Click to add to .gitignore';
+          riskPill.addEventListener('click', (e) => {
+            e.stopPropagation();
+            vscode.postMessage({
+              command: 'ignoreFile',
+              relPath: file.relPath,
+              status: file.status
+            });
+          });
+          info.appendChild(riskPill);
+        }
+
+        // Clicking file row opens the file directly in the editor
         info.addEventListener('click', (e) => {
           e.stopPropagation();
           vscode.postMessage({
@@ -4857,101 +6013,108 @@ class SmartGitViewProvider {
           });
         });
 
-        // Action buttons container
+        // Right cluster: Hover-revealed action dock + anchored status badge
+        const rightCluster = document.createElement('div');
+        rightCluster.className = 'file-right';
+
         const actions = document.createElement('div');
         actions.className = 'file-actions';
 
-        // 1. Stage / Accept button (or Unstage if already staged)
+        // 1. Stage / Unstage
         const btnStage = document.createElement('button');
+        btnStage.type = 'button';
         if (file.isStaged) {
           btnStage.className = 'file-action-btn file-action-btn-staged';
-          btnStage.title = 'Unstage changes in ' + file.fileName;
+          btnStage.title = 'Unstage ' + file.fileName;
           btnStage.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 0 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0z"/></svg>';
           btnStage.addEventListener('click', (e) => {
             e.stopPropagation();
-            vscode.postMessage({
-              command: 'unstageFile',
-              relPath: file.relPath
-            });
+            vscode.postMessage({ command: 'unstageFile', relPath: file.relPath });
           });
         } else {
           btnStage.className = 'file-action-btn file-action-btn-stage';
-          btnStage.title = 'Stage / Accept changes in ' + file.fileName;
+          btnStage.title = 'Stage ' + file.fileName;
           btnStage.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 2a.75.75 0 0 1 .75.75v4.5h4.5a.75.75 0 0 1 0 1.5h-4.5v4.5a.75.75 0 0 1-1.5 0v-4.5h-4.5a.75.75 0 0 1 0-1.5h4.5v-4.5A.75.75 0 0 1 8 2z"/></svg>';
           btnStage.addEventListener('click', (e) => {
             e.stopPropagation();
-            vscode.postMessage({
-              command: 'stageFile',
-              relPath: file.relPath
-            });
+            vscode.postMessage({ command: 'stageFile', relPath: file.relPath });
           });
         }
 
-        // 2. Discard button
+        // 2. Discard
         const btnDiscard = document.createElement('button');
+        btnDiscard.type = 'button';
         btnDiscard.className = 'file-action-btn file-action-btn-discard';
         btnDiscard.title = 'Discard changes in ' + file.fileName + '...';
         btnDiscard.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 3.5a.75.75 0 0 0-1.28-.53l-3 3a.75.75 0 0 0 0 1.06l3 3a.75.75 0 0 0 1.28-.53V7.75h4.75a4.5 4.5 0 0 1 4.5 4.5v.75a.75.75 0 0 0 1.5 0v-.75a6 6 0 0 0-6-6H4.5V3.5z"/></svg>';
         btnDiscard.addEventListener('click', (e) => {
           e.stopPropagation();
-          vscode.postMessage({
-            command: 'discardFile',
-            relPath: file.relPath,
-            status: file.status
-          });
+          vscode.postMessage({ command: 'discardFile', relPath: file.relPath, status: file.status });
         });
 
-        // 3. "Open File" button (file editor icon)
-        const btnOpenFile = document.createElement('button');
-        btnOpenFile.className = 'file-action-btn';
-        btnOpenFile.title = 'Open ' + file.fileName + ' in editor';
-        btnOpenFile.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M4 1h6l4 4v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1zm5 1H4v12h9V6H9V2zm1 0v3h3l-3-3z"/></svg>';
-        btnOpenFile.addEventListener('click', (e) => {
+        // 3. Add to .gitignore (file / folder / pattern)
+        const btnIgnore = document.createElement('button');
+        btnIgnore.type = 'button';
+        btnIgnore.className = 'file-action-btn file-action-btn-ignore';
+        btnIgnore.title = 'Add ' + file.fileName + ' or its folder to .gitignore...';
+        btnIgnore.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM3 8a5 5 0 0 1 8.07-3.95L4.05 11.07A4.98 4.98 0 0 1 3 8zm5 5a4.98 4.98 0 0 1-3.07-1.05l7.02-7.02A5 5 0 0 1 8 13z"/></svg>';
+        btnIgnore.addEventListener('click', (e) => {
           e.stopPropagation();
-          vscode.postMessage({
-            command: 'openFile',
-            relPath: file.relPath
-          });
+          vscode.postMessage({ command: 'ignoreFile', relPath: file.relPath, status: file.status });
         });
 
-        // 2. "Open Diff" button (diff split icon)
+        // 4. Reveal in File Explorer / Finder
+        const btnRevealFolder = document.createElement('button');
+        btnRevealFolder.type = 'button';
+        btnRevealFolder.className = 'file-action-btn file-action-btn-folder';
+        btnRevealFolder.title = 'Reveal ' + file.fileName + ' in File Explorer';
+        btnRevealFolder.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M1.75 2.5A1.75 1.75 0 0 0 0 4.25v7.5C0 12.716.784 13.5 1.75 13.5h12.5A1.75 1.75 0 0 0 16 11.75v-6A1.75 1.75 0 0 0 14.25 4H7.536a.25.25 0 0 1-.177-.073L6.03 2.72A1.75 1.75 0 0 0 4.793 2.5H1.75zM1.5 4.25a.25.25 0 0 1 .25-.25h3.043a.25.25 0 0 1 .177.073l1.33 1.207c.327.297.753.47 1.196.47h6.754a.25.25 0 0 1 .25.25v5.75a.25.25 0 0 1-.25.25H1.75a.25.25 0 0 1-.25-.25v-7.5z"/></svg>';
+        btnRevealFolder.addEventListener('click', (e) => {
+          e.stopPropagation();
+          vscode.postMessage({ command: 'revealInOS', relPath: file.relPath });
+        });
+
+        // 5. Open Diff
         const btnOpenDiff = document.createElement('button');
+        btnOpenDiff.type = 'button';
         btnOpenDiff.className = 'file-action-btn';
         btnOpenDiff.title = 'View diff against HEAD';
         btnOpenDiff.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M4 2h3v12H4V2zm5 0h3v12H9V2zM1 4h1v8H1V4zm13 0h1v8h-1V4z"/></svg>';
         btnOpenDiff.addEventListener('click', (e) => {
           e.stopPropagation();
-          vscode.postMessage({
-            command: 'openDiff',
-            relPath: file.relPath,
-            status: file.status
-          });
-        });
-
-        // 3. Status badge (M, U, A, D) - clicking it opens diff
-        const badgeSpan = document.createElement('span');
-        badgeSpan.className = 'status-badge status-' + (file.status || 'm').toLowerCase();
-        badgeSpan.textContent = file.status;
-        badgeSpan.title = (file.status === 'M' ? 'Modified' : file.status === 'U' ? 'Untracked' : file.status === 'D' ? 'Deleted' : 'Added') + ' (Click to view diff)';
-        badgeSpan.addEventListener('click', (e) => {
-          e.stopPropagation();
-          vscode.postMessage({
-            command: 'openDiff',
-            relPath: file.relPath,
-            status: file.status
-          });
+          vscode.postMessage({ command: 'openDiff', relPath: file.relPath, status: file.status });
         });
 
         actions.appendChild(btnStage);
         actions.appendChild(btnDiscard);
+        actions.appendChild(btnIgnore);
+        actions.appendChild(btnRevealFolder);
         actions.appendChild(btnOpenDiff);
-        actions.appendChild(btnOpenFile);
-        actions.appendChild(badgeSpan);
+
+        // Status badge (always visible on the right edge)
+        const badgeSpan = document.createElement('span');
+        badgeSpan.className = 'status-badge status-' + (file.status || 'm').toLowerCase();
+        badgeSpan.textContent = file.status;
+        badgeSpan.title = (file.status === 'M' ? 'Modified' : file.status === 'U' ? 'Untracked' : file.status === 'D' ? 'Deleted' : file.status === 'R' ? 'Renamed' : 'Added') + ' — Click to view diff';
+        badgeSpan.addEventListener('click', (e) => {
+          e.stopPropagation();
+          vscode.postMessage({ command: 'openDiff', relPath: file.relPath, status: file.status });
+        });
+
+        rightCluster.appendChild(actions);
+        rightCluster.appendChild(badgeSpan);
 
         item.appendChild(info);
-        item.appendChild(actions);
-
+        item.appendChild(rightCluster);
         list.appendChild(item);
+      });
+    }
+
+    const btnReviewRisky = document.getElementById('btnReviewRisky');
+    if (btnReviewRisky) {
+      btnReviewRisky.addEventListener('click', (e) => {
+        e.stopPropagation();
+        vscode.postMessage({ command: 'reviewRiskyFiles' });
       });
     }
 
@@ -4959,7 +6122,7 @@ class SmartGitViewProvider {
     const filesList = document.getElementById('filesList');
     const chevron = document.getElementById('changesChevron');
     changesToggle.addEventListener('click', (e) => {
-      if (e.target.id === 'btnRefreshFiles' || e.target.closest('.changes-actions')) return;
+      if (e.target.closest('.section-actions')) return;
       filesList.classList.toggle('collapsed');
       chevron.classList.toggle('collapsed');
     });
@@ -4992,8 +6155,8 @@ class SmartGitViewProvider {
         const modePill = document.getElementById('modePill');
         const modeIcon = document.getElementById('modeIcon');
         const modeText = document.getElementById('modeText');
-        const SHIELD_ICON = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0c-.3 0-.6.1-.8.3L1.7 3.5C1.3 3.8 1 4.3 1 4.8v4.5c0 4.2 3.1 6.5 6.6 6.7h.8c3.5-.2 6.6-2.5 6.6-6.7V4.8c0-.5-.3-1-.7-1.3L8.8.3C8.6.1 8.3 0 8 0zm0 1.5l5 2.5v5.3c0 3.2-2.3 5-5 5.2-2.7-.2-5-2-5-5.2V4l5-2.5z"/></svg>';
-        const ZAP_ICON = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8.5 0L1 9h5v7l7.5-9H8.5V0z"/></svg>';
+        const SHIELD_ICON = '<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0c-.3 0-.6.1-.8.3L1.7 3.5C1.3 3.8 1 4.3 1 4.8v4.5c0 4.2 3.1 6.5 6.6 6.7h.8c3.5-.2 6.6-2.5 6.6-6.7V4.8c0-.5-.3-1-.7-1.3L8.8.3C8.6.1 8.3 0 8 0zm0 1.5l5 2.5v5.3c0 3.2-2.3 5-5 5.2-2.7-.2-5-2-5-5.2V4l5-2.5z"/></svg>';
+        const ZAP_ICON = '<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M8.5 0L1 9h5v7l7.5-9H8.5V0z"/></svg>';
         if (msg.isFast) {
           modePill.className = 'pill pill-fast';
           if (modeIcon) modeIcon.innerHTML = ZAP_ICON;
